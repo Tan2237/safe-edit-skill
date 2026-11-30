@@ -157,7 +157,7 @@ class DoctorTests(unittest.TestCase):
                 copied = next(
                     item
                     for item in report["skillCopies"]
-                    if item["path"] == str(skill)
+                    if Path(item["path"]).resolve() == skill.resolve()
                 )
                 self.assertFalse(copied["matchesCurrent"])
 
@@ -325,7 +325,7 @@ class DoctorTests(unittest.TestCase):
                 entry = next(
                     item
                     for item in report["configs"]
-                    if item["path"] == str(path)
+                    if Path(item["path"]).resolve() == path.resolve()
                 )
                 self.assertTrue(entry["entryPresent"])
                 self.assertEqual(entry["entrySource"], source)
@@ -379,7 +379,7 @@ class DoctorTests(unittest.TestCase):
                 entry = next(
                     item
                     for item in report["configs"]
-                    if item["path"] == str(path)
+                    if Path(item["path"]).resolve() == path.resolve()
                 )
                 self.assertEqual(entry["status"], "disabled")
                 self.assertFalse(entry["entryEnabled"])
@@ -419,7 +419,7 @@ class DoctorTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         entry = next(
-            item for item in report["configs"] if item["path"] == str(path)
+            item for item in report["configs"] if Path(item["path"]).resolve() == path.resolve()
         )
         self.assertEqual(entry["entrySource"], "native")
         self.assertEqual(entry["status"], "ok")
@@ -461,7 +461,7 @@ class DoctorTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         entry = next(
-            item for item in report["configs"] if item["path"] == str(path)
+            item for item in report["configs"] if Path(item["path"]).resolve() == path.resolve()
         )
         self.assertEqual(entry["section"], "mcpServers")
         self.assertEqual(entry["clients"], ["vscode"])
@@ -498,7 +498,7 @@ class DoctorTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         entry = next(
-            item for item in report["configs"] if item["path"] == str(path)
+            item for item in report["configs"] if Path(item["path"]).resolve() == path.resolve()
         )
         self.assertEqual(entry["clients"], ["vscode"])
         self.assertTrue(entry["entryPresent"])
@@ -534,7 +534,7 @@ class DoctorTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         entries = [
-            item for item in report["configs"] if item["path"] == str(path)
+            item for item in report["configs"] if Path(item["path"]).resolve() == path.resolve()
         ]
         self.assertEqual(len(entries), 1)
         self.assertEqual(
@@ -571,7 +571,7 @@ class DoctorTests(unittest.TestCase):
                 )
 
         copied = next(
-            item for item in copies if item["path"] == str(skill)
+            item for item in copies if Path(item["path"]).resolve() == skill.resolve()
         )
         self.assertTrue(copied["coreMatches"])
         self.assertTrue(copied["versionMatches"])
@@ -605,7 +605,7 @@ class DoctorTests(unittest.TestCase):
         copied = next(
             item
             for item in report["skillCopies"]
-            if item["path"] == str(skill)
+            if Path(item["path"]).resolve() == skill.resolve()
         )
         self.assertTrue(copied["coreMatches"])
         self.assertTrue(copied["docsVerifiable"])
@@ -645,7 +645,7 @@ class DoctorTests(unittest.TestCase):
                 copied = next(
                     item
                     for item in report["skillCopies"]
-                    if item["path"] == str(skill)
+                    if Path(item["path"]).resolve() == skill.resolve()
                 )
                 self.assertFalse(copied["matchesCurrent"])
                 if kind == "core":

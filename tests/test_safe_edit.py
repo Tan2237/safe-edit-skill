@@ -6459,12 +6459,15 @@ value = frozenset({'"', '%', '!', '\\r', '\\n', '`'})"""
 
         with patch.object(m, "_get_tmp_dir", return_value=str(temp_root)):
             lock = m.FileLock(path, 1, 0)
-            m._get_kernel_lock_dir()
-            shutil.rmtree(temp_root / "safe-edit")
+            legacy_root = temp_root / "safe-edit"
+            kernel_root = m._get_kernel_lock_dir().parent
+            shutil.rmtree(legacy_root)
+            if kernel_root != legacy_root:
+                shutil.rmtree(kernel_root)
 
             with lock:
-                self.assertTrue((temp_root / "safe-edit" / "locks").is_dir())
-                self.assertTrue((temp_root / "safe-edit" / "kernel-v2").is_dir())
+                self.assertTrue((legacy_root / "locks").is_dir())
+                self.assertTrue((kernel_root / "kernel-v2").is_dir())
 
     def test_protocol2_uses_legacy_marker_namespace(self):
         m = self._import_safe_edit()
@@ -12118,7 +12121,7 @@ value = frozenset({'"', '%', '!', '\\r', '\\n', '`'})"""
         payload = json.loads(result.stdout)
         self.assertEqual(payload["error"]["type"], "validation_error")
         self.assertIn("file name exceeds", payload["error"]["message"])
-        self.assertFalse(target.exists())
+        self.assertNotIn(target.name, os.listdir(target.parent))
         self.assertNotIn("Traceback", result.stderr)
 
     def test_transaction_create_overlong_name_reports_validation_error(self):
@@ -12146,7 +12149,7 @@ value = frozenset({'"', '%', '!', '\\r', '\\n', '`'})"""
         payload = json.loads(result.stdout)
         self.assertEqual(payload["error"]["type"], "validation_error")
         self.assertIn("file name exceeds", payload["error"]["message"])
-        self.assertFalse(target.exists())
+        self.assertNotIn(target.name, os.listdir(target.parent))
         self.assertNotIn("Traceback", result.stderr)
 
     def test_remove_file_permission_error_reports_file_error_json(self):
