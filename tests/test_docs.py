@@ -95,7 +95,7 @@ class DocumentationTests(unittest.TestCase):
 
     def test_skill_route_and_cli_option_rules_are_unambiguous(self):
         text = SKILL.read_text(encoding="utf-8")
-        self.assertIn("regardless\nof `editStrategy`", text)
+        self.assertRegex(text, r"regardless\s+of `editStrategy`")
         self.assertIn("Options documented by `--help`", text)
         self.assertIn('python "SAFE_EDIT_SCRIPT" --help', text)
 

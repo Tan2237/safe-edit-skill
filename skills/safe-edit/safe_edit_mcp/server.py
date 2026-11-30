@@ -40,6 +40,30 @@ MAX_PENDING_PREPARED_OUTPUT_BYTES = 16 * 1024 * 1024
 PENDING_TRANSACTION_OVERHEAD_BYTES = 512
 MAX_LOCK_TIMEOUT_SECONDS = 60 * 60
 MAX_COMPAT_TEXT_BYTES = 256 * 1024
+MAX_COMPAT_FILES_BYTES = 64 * 1024
+MAX_COMPAT_ERROR_MESSAGE_CHARS = 512
+MAX_COMPAT_LABEL_CHARS = 128
+MAX_COMPAT_FILE_CHARS = 1024
+COMPAT_SMALL_FIELDS = (
+    "dryRun",
+    "failureReason",
+    "rootCause",
+    "failureClass",
+    "statRequired",
+    "transactionIdConsumed",
+    "partialWrite",
+    "written",
+    "rolledBack",
+    "rollbackConflict",
+)
+COMPAT_RETRY_FIELDS = (
+    "expectedSha256",
+    "autoMatch",
+    "autoEolMatch",
+    "ignoreIndent",
+    "ignoreEol",
+    "normalizeWhitespace",
+)
 SERVER_INSTANCE_ID = secrets.token_hex(8)
 _PENDING_TRANSACTIONS: Dict[str, Dict[str, Any]] = {}
 
@@ -1164,6 +1188,138 @@ def _compact_compatibility_preview(
     }
 
 
+def _bounded_compat_text(value: Any, max_chars: int) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    if len(value) <= max_chars:
+        return value
+    return value[:max_chars] + "..."
+
+
+def _compat_small_value(value: Any) -> Any:
+    if value is None or type(value) in (bool, int):
+        return value
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _bounded_compat_text(value, MAX_COMPAT_LABEL_CHARS)
+    return None
+
+
+def _compact_compatibility_error(
+    error: Any,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(error, dict):
+        return None
+    preview: Dict[str, Any] = {}
+    for key in ("type", "reason"):
+        text = _bounded_compat_text(error.get(key), MAX_COMPAT_LABEL_CHARS)
+        if text is not None:
+            preview[key] = text
+    message = error.get("message")
+    if isinstance(message, str):
+        if len(message) <= MAX_COMPAT_ERROR_MESSAGE_CHARS:
+            preview["message"] = message
+        else:
+            preview["messageOmitted"] = True
+            preview["messageChars"] = len(message)
+    return preview or None
+
+
+def _compact_compatibility_recommended_action(
+    action: Any,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(action, dict):
+        return None
+    preview: Dict[str, Any] = {}
+    action_type = _bounded_compat_text(
+        action.get("type"), MAX_COMPAT_LABEL_CHARS
+    )
+    if action_type is not None:
+        preview["type"] = action_type
+    confidence = action.get("confidence")
+    if type(confidence) is int:
+        preview["confidence"] = confidence
+    elif type(confidence) is float and math.isfinite(confidence):
+        preview["confidence"] = confidence
+    return preview or None
+
+
+def _compact_compatibility_retry_strategy(
+    strategy: Any,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(strategy, dict):
+        return None
+    preview: Dict[str, Any] = {}
+    sources = [strategy]
+    patch = strategy.get("argumentsPatch")
+    if isinstance(patch, dict):
+        sources.append(patch)
+    for source in sources:
+        for key in COMPAT_RETRY_FIELDS:
+            if key in preview or key not in source:
+                continue
+            value = source[key]
+            if key == "expectedSha256":
+                text = _bounded_compat_text(value, 64)
+                if text is not None:
+                    preview[key] = text
+            elif type(value) is bool:
+                preview[key] = value
+    return preview or None
+
+
+def _compact_compatibility_stat_files(
+    summary: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    command = summary.get("command")
+    if command == "stat":
+        items: List[Any] = [summary]
+    elif command == "stat-many":
+        files = summary.get("files")
+        if not isinstance(files, list):
+            return None
+        items = files
+    else:
+        return None
+    previews: List[Dict[str, Any]] = []
+    used_bytes = 0
+    for item in items:
+        if not isinstance(item, dict):
+            break
+        preview: Dict[str, Any] = {}
+        file_path = _bounded_compat_text(
+            item.get("file"), MAX_COMPAT_FILE_CHARS
+        )
+        if file_path is not None:
+            preview["file"] = file_path
+        sha256 = _bounded_compat_text(item.get("sha256"), 64)
+        if sha256 is not None:
+            preview["sha256"] = sha256
+        size_bytes = item.get("sizeBytes")
+        if (
+            type(size_bytes) is int
+            and 0 <= size_bytes <= MAX_FILE_BYTES
+        ):
+            preview["sizeBytes"] = size_bytes
+        if not preview:
+            break
+        separator = 1 if previews else 0
+        entry_size = _json_size_with_limit(
+            preview, MAX_COMPAT_FILES_BYTES - used_bytes - separator
+        )
+        if entry_size is None:
+            break
+        used_bytes += entry_size + separator
+        previews.append(preview)
+    return {
+        "files": previews,
+        "filesReturned": len(previews),
+        "filesTotal": len(items),
+        "filesTruncated": len(previews) < len(items),
+    }
+
+
 def _tool_result(summary: Dict[str, Any]) -> Dict[str, Any]:
     compatibility_size = _json_size_with_limit(
         summary, MAX_COMPAT_TEXT_BYTES
@@ -1171,7 +1327,7 @@ def _tool_result(summary: Dict[str, Any]) -> Dict[str, Any]:
     if compatibility_size is not None:
         content_text = _json_bytes(summary).decode("utf-8")
     else:
-        compatibility_summary = {
+        compatibility_summary: Dict[str, Any] = {
             "ok": summary.get("ok"),
             "command": summary.get("command"),
             "fileCount": summary.get("fileCount"),
@@ -1180,13 +1336,36 @@ def _tool_result(summary: Dict[str, Any]) -> Dict[str, Any]:
             "truncated": True,
             "compatibilityTextLimitBytes": MAX_COMPAT_TEXT_BYTES,
         }
+        for key in COMPAT_SMALL_FIELDS:
+            if key not in summary or key in compatibility_summary:
+                continue
+            compatibility_summary[key] = _compat_small_value(
+                summary[key]
+            )
         if summary.get("transactionId") is not None:
             compatibility_summary["transactionId"] = summary[
                 "transactionId"
             ]
-        preview = _compact_compatibility_preview(summary)
-        if preview is not None:
-            compatibility_summary.update(preview)
+        error_preview = _compact_compatibility_error(summary.get("error"))
+        if error_preview is not None:
+            compatibility_summary["error"] = error_preview
+        action_preview = _compact_compatibility_recommended_action(
+            summary.get("recommendedAction")
+        )
+        if action_preview is not None:
+            compatibility_summary["recommendedAction"] = action_preview
+        retry_preview = _compact_compatibility_retry_strategy(
+            summary.get("retryStrategy")
+        )
+        if retry_preview is not None:
+            compatibility_summary["retryStrategy"] = retry_preview
+        files_preview = _compact_compatibility_stat_files(summary)
+        if files_preview is not None:
+            compatibility_summary.update(files_preview)
+        else:
+            preview = _compact_compatibility_preview(summary)
+            if preview is not None:
+                compatibility_summary.update(preview)
         content_text = _json_bytes(compatibility_summary).decode("utf-8")
     return {
         "content": [

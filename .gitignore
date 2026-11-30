@@ -3,8 +3,10 @@
 .agents/plugins/*
 !.agents/plugins/marketplace.json
 __pycache__/
-tests/perf/
+tests/perf/test_*.txt
 build/
+dist/
 *.egg-info/
 .pytest_cache/
+*.safe-edit.bak*
 .reasonix/

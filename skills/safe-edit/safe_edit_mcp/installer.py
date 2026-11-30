@@ -187,12 +187,47 @@ def _render_config(
 def _next_backup(path: Path) -> Path:
     candidate = path.with_name(path.name + ".safe-edit.bak")
     counter = 1
-    while candidate.exists():
+    while os.path.lexists(candidate):
         candidate = path.with_name(
             f"{path.name}.safe-edit.bak.{counter}"
         )
         counter += 1
     return candidate
+
+
+def _create_backup(path: Path, data: bytes) -> Path:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    while True:
+        backup = _next_backup(path)
+        try:
+            fd = os.open(str(backup), flags, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            stream = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            with stream:
+                fchmod = getattr(os, "fchmod", None)
+                if fchmod is not None:
+                    try:
+                        fchmod(stream.fileno(), 0o600)
+                    except OSError:
+                        pass
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            try:
+                backup.unlink()
+            except OSError:
+                pass
+            raise
+        return backup
 
 
 def _write_atomic(action: FileAction) -> Optional[Path]:
@@ -201,8 +236,7 @@ def _write_atomic(action: FileAction) -> Optional[Path]:
     action.path.parent.mkdir(parents=True, exist_ok=True)
     backup = None
     if action.original is not None:
-        backup = _next_backup(action.path)
-        shutil.copy2(str(action.path), str(backup))
+        backup = _create_backup(action.path, action.original)
     fd, temporary_name = tempfile.mkstemp(
         prefix=f".{action.path.name}.",
         suffix=".tmp",

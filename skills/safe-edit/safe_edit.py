@@ -159,6 +159,7 @@ def _read_lock_pid(lock_path: Path) -> Optional[int]:
 # Pre-compiled regex for line ending detection (used by split_records)
 # Matches CRLF, CR, or LF - order matters: CRLF must be first to avoid partial matches
 _LINE_ENDING_RE = re.compile(r'(\r\n|\r|\n)')
+_SPLITLINE_SEPARATOR_RE = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 _WHITESPACE_RE = re.compile(r"\s+")
 _TRAILING_WHITESPACE_RE = re.compile(r"(?<![ \t])[ \t]+(?=\r\n|\r|\n|\Z)")
 _NON_CRLF_LINE_SEPARATOR_RE = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
@@ -221,6 +222,7 @@ _DIAGNOSTIC_ATTRS = (
     "_file_not_found",
     "_diagnostic_closest_match",
     "_diagnostic_dry_run",
+    "_diagnostic_error_type",
     "_diagnostic_failure_stage",
     "_diagnostic_context_field",
     "_diagnostic_context_value",
@@ -230,6 +232,7 @@ _DIAGNOSTIC_ATTRS = (
     "_transaction_rolled_back",
     "_transaction_partial_write",
     "_transaction_rollback_conflict",
+    "_transaction_publish_conflict",
     "_transaction_rollback_errors",
 )
 
@@ -776,6 +779,15 @@ def build_error_payload(
     """
     error_message = str(exc)
     error_type = classify_error_type(error_message)
+    publish_conflict = bool(
+        getattr(exc, "_transaction_publish_conflict", False)
+    )
+    diagnostic_error_type = getattr(exc, "_diagnostic_error_type", None)
+    if publish_conflict:
+        if error_type != "hash_mismatch":
+            error_type = "transaction_conflict"
+    elif isinstance(diagnostic_error_type, str) and diagnostic_error_type:
+        error_type = diagnostic_error_type
     match_count_details: Optional[Tuple[int, int]] = None
     if error_type == "match_count_mismatch":
         count_match = re.search(
@@ -855,6 +867,9 @@ def build_error_payload(
     transaction_rollback_errors = getattr(
         exc, "_transaction_rollback_errors", None
     )
+    transaction_publish_conflict = getattr(
+        exc, "_transaction_publish_conflict", None
+    )
     if isinstance(transaction_written, bool):
         error_obj["written"] = transaction_written
     if isinstance(transaction_rolled_back, bool):
@@ -867,6 +882,8 @@ def build_error_payload(
         error_obj["rollbackErrors"] = [
             str(item) for item in transaction_rollback_errors
         ]
+    if transaction_publish_conflict:
+        error_obj["publishConflict"] = True
 
     operation_index = getattr(exc, "_diagnostic_operation_index", None)
     target_fragment, target_truncated = _diagnostic_target_fragment(
@@ -999,6 +1016,18 @@ def build_error_payload(
         if lock_age is not None:
             error_obj["lockAgeSeconds"] = lock_age
         error_obj["recommendedAction"] = {"type": "retry_after_lock_clears", "confidence": 0.8}
+
+    # Stable publish/claim conflict recovery. Classification comes from the
+    # exception attribute, never from the localized OS error message.
+    if error_type == "transaction_conflict":
+        error_obj["failureClass"] = "RE_READ_REQUIRED"
+        error_obj["rootCause"] = "transaction_publish_conflict"
+        error_obj["failureReason"] = "transaction_publish_conflict"
+        error_obj["error"]["reason"] = "transaction_publish_conflict"
+        error_obj["recommendedAction"] = {
+            "type": "re_stat_and_retry",
+            "confidence": 0.95,
+        }
 
     # Structured recovery info for stale-hash errors
     if error_type == "hash_mismatch":
@@ -2093,6 +2122,20 @@ def _explained_match_error(
     return exc
 
 
+def _match_not_found_error(
+    message: str,
+    explain: bool,
+    expected: str,
+    actual_text: str,
+) -> SafeEditError:
+    if explain:
+        exc = _explained_match_error(message, expected, actual_text)
+    else:
+        exc = SafeEditError(message)
+    setattr(exc, "_diagnostic_error_type", "match_not_found")
+    return exc
+
+
 def find_context_anchor(
     text: str,
     context_pattern: str,
@@ -2381,7 +2424,10 @@ def check_fs_capability(target_file: str) -> Dict[str, Any]:
     tmp_dir = _get_tmp_dir()
 
     # 1. Check target directory writability (best-effort, non-destructive probe)
-    target_dir = str(Path(target_file).resolve().parent)
+    try:
+        target_dir = str(Path(target_file).resolve().parent)
+    except (OSError, ValueError):
+        target_dir = str(Path(os.path.abspath(target_file)).parent)
     if _probe_temp_file(target_dir, ".safe-edit-probe-"):
         result["directoryWritable"] = True
     else:
@@ -2418,9 +2464,11 @@ _FS_CAPABILITY_CACHE: Dict[
 
 
 def _fs_capability_cache_key(target_file: str) -> str:
-    return os.path.normcase(
-        os.path.abspath(str(Path(target_file).resolve().parent))
-    )
+    try:
+        parent = Path(target_file).resolve().parent
+    except (OSError, ValueError):
+        parent = Path(os.path.abspath(target_file)).parent
+    return os.path.normcase(os.path.abspath(str(parent)))
 
 
 def _copy_fs_capability(value: Dict[str, Any]) -> Dict[str, Any]:
@@ -2764,6 +2812,24 @@ def _find_whitespace_spans(text: str, pattern: str) -> List[Tuple[int, int]]:
     return list(_iter_whitespace_spans(text, pattern))
 
 
+def _split_splitline_record(record: str) -> Tuple[str, str]:
+    if record.endswith("\r\n"):
+        return record[:-2], "\r\n"
+    if record and record[-1] in _SPLITLINE_SEPARATOR_CHARS:
+        return record[:-1], record[-1]
+    return record, ""
+
+
+def _normalize_for_match_lines(text: str, ignore_eol: bool) -> str:
+    parts: List[str] = []
+    for record in text.splitlines(keepends=True):
+        content, ending = _split_splitline_record(record)
+        if ignore_eol and ending in ("\r\n", "\r", "\n"):
+            ending = "\n"
+        parts.append(content.lstrip() + ending)
+    return "".join(parts)
+
+
 def normalize_for_match(text: str, ignore_indent: bool = False, ignore_eol: bool = False, normalize_whitespace: bool = False) -> str:
     """Normalize text for matching with controlled whitespace flexibility.
     
@@ -2780,11 +2846,11 @@ def normalize_for_match(text: str, ignore_indent: bool = False, ignore_eol: bool
         Normalized text for matching
     """
     if ignore_indent:
-        # Remove leading whitespace from each line
-        text = '\n'.join(line.lstrip() for line in text.split('\n'))
-    
-    if ignore_eol:
-        # Normalize all line endings to LF
+        # Strip indentation per splitlines record while preserving every
+        # original separator, including CR-only and rare separators.
+        text = _normalize_for_match_lines(text, ignore_eol)
+    elif ignore_eol:
+        # Normalize CRLF/CR line endings to LF.
         text = text.replace('\r\n', '\n').replace('\r', '\n')
     
     if normalize_whitespace:
@@ -2985,6 +3051,15 @@ def apply_literal_edit_cascade(
     Raises SafeEditError if no level can find a match.
     """
     old = str(operation["old"])
+    expected_count = operation.get("expected_count")
+    zero_expected = False
+    if expected_count is not None:
+        try:
+            zero_expected = int(expected_count) == 0
+        except (TypeError, ValueError):
+            zero_expected = False
+    last_error: Optional[SafeEditError] = None
+    last_zero_result: Optional[Tuple[str, int, str]] = None
     # Each relaxed strategy owns at most one normalized file copy.  Failed
     # strategy temporaries are released before the next strategy begins.
     for strategy_label, ignore_indent, ignore_eol, normalize_whitespace in _AUTO_MATCH_PIPELINE:
@@ -2999,11 +3074,20 @@ def apply_literal_edit_cascade(
                 context_before=context_before,
                 context_after=context_after,
             )
+            if changed == 0 and not zero_expected:
+                # A no-op result from an earlier strategy must not hide a
+                # later strategy that can actually find the target.
+                last_zero_result = (new_text, changed, strategy_label)
+                continue
             # Success — return with the strategy that worked
             return (new_text, changed, strategy_label)
         except SafeEditError as exc:
-            # Only catch "not found" errors; let other errors (count mismatch, etc.) propagate
-            if "was not found" not in str(exc) and "not found" not in str(exc):
+            # Retry only structured match-not-found errors; count mismatches
+            # and every other failure must propagate unchanged.
+            if (
+                getattr(exc, "_diagnostic_error_type", None)
+                != "match_not_found"
+            ):
                 raise
             last_error = exc
             continue
@@ -3045,6 +3129,9 @@ def apply_literal_edit_cascade(
                 )
                 raise
 
+    if last_zero_result is not None and not zero_expected:
+        return (text, 0, "no-match")
+
     # Nothing worked.  Cache any fuzzy/diagnostic search on the exception so
     # JSON error analysis never scans the file a second time.
     if last_error is not None:
@@ -3062,7 +3149,7 @@ def apply_literal_edit_cascade(
                 closest_match=_CachedFuzzyMatch(old, closest_match),
             )
             message += f"\n\n{explanation}"
-        exc = SafeEditError(message)
+        exc = _match_not_found_error(message, False, old, text)
         if closest_match is not _FUZZY_MATCH_UNSET:
             setattr(
                 exc,
@@ -3070,7 +3157,7 @@ def apply_literal_edit_cascade(
                 _CachedFuzzyMatch(old, closest_match),
             )
         raise exc
-    raise last_error  # type: ignore[misc]
+    return (text, 0, "no-match")
 
 
 def parse_diff_input(diff_text: str) -> List[Dict[str, Any]]:
@@ -3152,17 +3239,25 @@ def _build_line_position_index(
     normalized_starts: List[int] = []
     original_offset = 0
     normalized_offset = 0
-    lines = original_text.split("\n")
+    records = original_text.splitlines(keepends=True)
+    if not records:
+        records = [""]
 
-    for line in lines:
+    for record in records:
+        content, ending = _split_splitline_record(record)
         original_starts.append(original_offset)
         normalized_starts.append(normalized_offset)
-        original_offset += len(line) + 1
+        normalized_content = content.lstrip() if ignore_indent else content
+        if ignore_eol and ending in ("\r\n", "\r", "\n"):
+            normalized_ending = "\n"
+        else:
+            normalized_ending = ending
+        original_offset += len(content) + len(ending)
+        normalized_offset += len(normalized_content) + len(normalized_ending)
 
-        normalized_line = line.lstrip(" \t") if ignore_indent else line
-        if ignore_eol and normalized_line.endswith("\r"):
-            normalized_line = normalized_line[:-1]
-        normalized_offset += len(normalized_line) + 1
+    if records and _split_splitline_record(records[-1])[1]:
+        original_starts.append(original_offset)
+        normalized_starts.append(normalized_offset)
 
     return _LinePositionIndex(
         tuple(original_starts),
@@ -3273,12 +3368,55 @@ class _WhitespacePositionMapper:
         return original_start, original_end - original_start
 
 
-def _context_before_window(text: str, pos: int, line_count: int) -> str:
+class _ContextBreakProfile(NamedTuple):
+    has_cr: bool
+    has_lf: bool
+
+
+def _context_break_profile(text: str) -> _ContextBreakProfile:
+    return _ContextBreakProfile("\r" in text, "\n" in text)
+
+
+def _rfind_break(
+    text: str,
+    character: str,
+    start: int,
+    end: int,
+    profile: _ContextBreakProfile,
+) -> int:
+    if character == "\r" and not profile.has_cr:
+        return -1
+    if character == "\n" and not profile.has_lf:
+        return -1
+    return text.rfind(character, start, end)
+
+
+def _find_break(
+    text: str,
+    character: str,
+    start: int,
+    profile: _ContextBreakProfile,
+) -> int:
+    if character == "\r" and not profile.has_cr:
+        return -1
+    if character == "\n" and not profile.has_lf:
+        return -1
+    return text.find(character, start)
+
+
+def _context_before_window(
+    text: str,
+    pos: int,
+    line_count: int,
+    profile: Optional[_ContextBreakProfile] = None,
+) -> str:
+    if profile is None:
+        profile = _context_break_profile(text)
     search_end = pos
     start = 0
     for _ in range(line_count):
-        lf_pos = text.rfind("\n", 0, search_end)
-        cr_pos = text.rfind("\r", 0, search_end)
+        lf_pos = _rfind_break(text, "\n", 0, search_end, profile)
+        cr_pos = _rfind_break(text, "\r", 0, search_end, profile)
         ending_pos = max(lf_pos, cr_pos)
         if ending_pos < 0:
             return text[:pos]
@@ -3294,13 +3432,20 @@ def _context_before_window(text: str, pos: int, line_count: int) -> str:
     return text[start:pos]
 
 
-def _context_after_window(text: str, pos: int, line_count: int) -> str:
+def _context_after_window(
+    text: str,
+    pos: int,
+    line_count: int,
+    profile: Optional[_ContextBreakProfile] = None,
+) -> str:
+    if profile is None:
+        profile = _context_break_profile(text)
     start = pos
     search_start = start
     end = len(text)
     for _ in range(line_count):
-        lf_pos = text.find("\n", search_start)
-        cr_pos = text.find("\r", search_start)
+        lf_pos = _find_break(text, "\n", search_start, profile)
+        cr_pos = _find_break(text, "\r", search_start, profile)
         candidates = tuple(
             item for item in (lf_pos, cr_pos) if item >= 0
         )
@@ -3445,6 +3590,11 @@ def _apply_edit_with_context(
         ignore_eol,
         normalize_whitespace,
     )
+    break_profile = (
+        _context_break_profile(text)
+        if context_before or context_after
+        else None
+    )
     expected = operation.get("expected_count")
     first_only = bool(operation.get("first", False))
     first_span: Optional[Tuple[int, int]] = None
@@ -3460,6 +3610,7 @@ def _apply_edit_with_context(
                 text,
                 pos,
                 before_context_line_count,
+                break_profile,
             )
             normalized_window = normalize_for_match(
                 window,
@@ -3475,6 +3626,7 @@ def _apply_edit_with_context(
                 text,
                 pos + length,
                 after_context_line_count,
+                break_profile,
             )
             normalized_window = normalize_for_match(
                 window,
@@ -3511,10 +3663,7 @@ def _apply_edit_with_context(
                 "old text was not found (after context filtering); "
                 "refusing a silent no-op"
             )
-        if explain:
-            exc = _explained_match_error(message, old, text)
-        else:
-            exc = SafeEditError(message)
+        exc = _match_not_found_error(message, explain, old, text)
         if candidate_count == 0:
             setattr(exc, "_diagnostic_failure_stage", "target")
         else:
@@ -3639,9 +3788,9 @@ def apply_literal_edit(text: str, operation: Dict[str, Any], newline: str, expla
                 message = (
                     "old text was not found; refusing a silent no-op"
                 )
-                if explain:
-                    raise _explained_match_error(message, old, text)
-                fail(message)
+                raise _match_not_found_error(
+                    message, explain, old, text
+                )
             return (
                 _replace_spans(
                     text,
@@ -3663,9 +3812,9 @@ def apply_literal_edit(text: str, operation: Dict[str, Any], newline: str, expla
                 message = (
                     "old text was not found; refusing a silent no-op"
                 )
-                if explain:
-                    raise _explained_match_error(message, old, text)
-                fail(message)
+                raise _match_not_found_error(
+                    message, explain, old, text
+                )
             if actual == 0:
                 return (text, 0, effective_strategy)
             if actual != int(expected):
@@ -3687,9 +3836,7 @@ def apply_literal_edit(text: str, operation: Dict[str, Any], newline: str, expla
         )
         if replaced == 0 and not bool(operation.get("no_op_ok", False)):
             message = "old text was not found; refusing a silent no-op"
-            if explain:
-                raise _explained_match_error(message, old, text)
-            fail(message)
+            raise _match_not_found_error(message, explain, old, text)
         return (replaced_text, replaced, effective_strategy)
 
     if _normalized_pair is None:
@@ -3703,7 +3850,7 @@ def apply_literal_edit(text: str, operation: Dict[str, Any], newline: str, expla
         normalized_text, normalized_old = _normalized_pair
 
     line_index = None
-    if ignore_indent and "\n" in text and not normalize_whitespace:
+    if ignore_indent and not normalize_whitespace:
         line_index = _LazyLinePositionIndex(
             text,
             ignore_indent,
@@ -3743,9 +3890,7 @@ def apply_literal_edit(text: str, operation: Dict[str, Any], newline: str, expla
     expected = operation.get("expected_count")
     if actual == 0 and not bool(operation.get("no_op_ok", False)):
         message = "old text was not found; refusing a silent no-op"
-        if explain:
-            raise _explained_match_error(message, old, text)
-        fail(message)
+        raise _match_not_found_error(message, explain, old, text)
     if actual == 0:
         return (text, 0, effective_strategy)
     if expected is not None and actual != int(expected):
@@ -3925,9 +4070,16 @@ def _find_original_position_line_based(
         normalized_offset = boundary - line_index.normalized_starts[line]
         if normalized_offset == 0:
             return original_start
-        line_end = original_text.find("\n", original_start)
-        if line_end < 0:
-            line_end = len(original_text)
+        if not ignore_indent:
+            return original_start + normalized_offset
+        separator = _SPLITLINE_SEPARATOR_RE.search(
+            original_text, original_start
+        )
+        line_end = (
+            separator.start()
+            if separator is not None
+            else len(original_text)
+        )
         indent = 0
         if ignore_indent:
             while (
@@ -5054,7 +5206,46 @@ def _common_suffix_length(
     return matched
 
 
-def _line_start_at(text: str, offset: int) -> int:
+class _LineBreakProfile(NamedTuple):
+    separators: Tuple[str, ...]
+    has_crlf: bool
+
+
+_RARE_LINE_BREAK_CHARS = (
+    "\v",
+    "\f",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\x85",
+    "\u2028",
+    "\u2029",
+)
+
+
+def _line_break_profile(text: str) -> _LineBreakProfile:
+    separators: List[str] = []
+    has_cr = "\r" in text
+    has_lf = "\n" in text
+    if has_cr:
+        separators.append("\r")
+    if has_lf:
+        separators.append("\n")
+    if _NON_CRLF_LINE_SEPARATOR_RE.search(text) is not None:
+        separators.extend(
+            char for char in _RARE_LINE_BREAK_CHARS if char in text
+        )
+    return _LineBreakProfile(
+        tuple(separators),
+        has_cr and has_lf and "\r\n" in text,
+    )
+
+
+def _line_start_at(
+    text: str,
+    offset: int,
+    profile: Optional[_LineBreakProfile] = None,
+) -> int:
     """Return the start of the splitlines record containing offset."""
     if offset <= 0:
         return 0
@@ -5070,9 +5261,13 @@ def _line_start_at(text: str, offset: int) -> int:
     ):
         probe -= 1
 
+    if profile is None:
+        profile = _line_break_profile(text)
+    if not profile.separators:
+        return 0
     separator = max(
         text.rfind(character, 0, probe)
-        for character in _SPLITLINE_SEPARATOR_CHARS
+        for character in profile.separators
     )
     if separator < 0:
         return 0
@@ -5085,36 +5280,51 @@ def _line_start_at(text: str, offset: int) -> int:
     return separator + 1
 
 
-def _line_end_at(text: str, offset: int) -> int:
-    """Return the exclusive end of the splitlines record at offset."""
-    if offset >= len(text):
-        return len(text)
+def _line_end_at(
+    text: str,
+    offset: int,
+    limit: Optional[int] = None,
+    profile: Optional[_LineBreakProfile] = None,
+) -> int:
+    """Return the record end at offset, bounded by *limit* when provided."""
+    text_size = len(text)
+    if limit is None:
+        limit = text_size
+    else:
+        limit = max(0, min(limit, text_size))
+    if offset >= limit:
+        return limit
     probe = max(0, offset)
     if (
-        text[probe] == "\n"
+        probe < limit
+        and text[probe] == "\n"
         and probe > 0
         and text[probe - 1] == "\r"
     ):
         probe -= 1
 
+    if profile is None:
+        profile = _line_break_profile(text)
+    if not profile.separators:
+        return limit
     positions = [
         position
         for position in (
-            text.find(character, probe)
-            for character in _SPLITLINE_SEPARATOR_CHARS
+            text.find(character, probe, limit)
+            for character in profile.separators
         )
         if position >= 0
     ]
     if not positions:
-        return len(text)
+        return limit
     separator = min(positions)
     if (
         text[separator] == "\r"
-        and separator + 1 < len(text)
+        and separator + 1 < text_size
         and text[separator + 1] == "\n"
     ):
-        return separator + 2
-    return separator + 1
+        return min(limit, separator + 2)
+    return min(limit, separator + 1)
 
 
 def _compact_window_bounds(
@@ -5122,57 +5332,90 @@ def _compact_window_bounds(
     change_start: int,
     change_end: int,
     context: int,
+    profile: Optional[_LineBreakProfile] = None,
 ) -> Tuple[int, int, int, int]:
     text_size = len(text)
     change_start = max(0, min(change_start, text_size))
     change_end = max(change_start, min(change_end, text_size))
+    if profile is None:
+        profile = _line_break_profile(text)
     zero_length = change_start == change_end
-    at_line_boundary = _line_start_at(text, change_start) == change_start
+    at_line_boundary = _line_start_at(
+        text, change_start, profile
+    ) == change_start
 
     if zero_length and at_line_boundary:
         # A pure whole-line insertion/deletion has a zero-count side.
         core_start = change_start
         core_end = change_start
     else:
-        core_start = _line_start_at(text, change_start)
+        core_start = _line_start_at(text, change_start, profile)
         # change_end is exclusive.  Probing it directly would pull the next
         # unchanged line into the core whenever a change ends at a boundary.
         end_probe = change_start if zero_length else change_end - 1
-        core_end = _line_end_at(text, end_probe)
+        core_end = _line_end_at(text, end_probe, profile=profile)
 
     window_start = core_start
     window_end = core_end
     for _ in range(context):
         if window_start > 0:
-            window_start = _line_start_at(text, window_start - 1)
+            window_start = _line_start_at(
+                text, window_start - 1, profile
+            )
         if window_end < text_size:
-            window_end = _line_end_at(text, window_end)
+            window_end = _line_end_at(
+                text, window_end, profile=profile
+            )
     return window_start, core_start, core_end, window_end
 
 
-def _count_line_breaks(text: str, start: int, end: int) -> int:
+def _count_line_breaks(
+    text: str,
+    start: int,
+    end: int,
+    profile: Optional[_LineBreakProfile] = None,
+) -> int:
     if end <= start:
         return 0
-    crlf = text.count("\r\n", start, end)
-    count = (
-        text.count("\n", start, end)
-        + text.count("\r", start, end)
-        - crlf
+    if profile is None:
+        profile = _line_break_profile(text)
+    separators = profile.separators
+    if not separators:
+        return 0
+    crlf = (
+        text.count("\r\n", start, end)
+        if profile.has_crlf
+        else 0
     )
-    count += sum(
-        1 for _ in _NON_CRLF_LINE_SEPARATOR_RE.finditer(text, start, end)
-    )
+    count = 0
+    if "\n" in separators:
+        count += text.count("\n", start, end)
+    if "\r" in separators:
+        count += text.count("\r", start, end)
+    count -= crlf
+    for character in separators:
+        if character not in "\r\n":
+            count += text.count(character, start, end)
     return count
 
 
-def _line_number_at(text: str, offset: int) -> int:
-    return _count_line_breaks(text, 0, offset) + 1
+def _line_number_at(
+    text: str,
+    offset: int,
+    profile: Optional[_LineBreakProfile] = None,
+) -> int:
+    return _count_line_breaks(text, 0, offset, profile) + 1
 
 
-def _line_count_between(text: str, start: int, end: int) -> int:
+def _line_count_between(
+    text: str,
+    start: int,
+    end: int,
+    profile: Optional[_LineBreakProfile] = None,
+) -> int:
     if end <= start:
         return 0
-    count = _count_line_breaks(text, start, end)
+    count = _count_line_breaks(text, start, end, profile)
     if text[end - 1] not in "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029":
         count += 1
     return count
@@ -5253,13 +5496,18 @@ def _take_compact_lines(
     *,
     focus_start: Optional[int] = None,
     focus_end: Optional[int] = None,
+    profile: Optional[_LineBreakProfile] = None,
 ) -> Tuple[List[str], bool]:
     lines: List[str] = []
     cursor = start
     truncated = False
     per_line_limit = max(256, _COMPACT_DIFF_MAX_CHARS // 4)
+    if profile is None:
+        profile = _line_break_profile(text)
     while cursor < end and len(lines) < limit:
-        line_end = min(end, _line_end_at(text, cursor))
+        line_end = _line_end_at(
+            text, cursor, end, profile=profile
+        )
         content_end = _line_content_end(text, cursor, line_end)
         content_length = content_end - cursor
 
@@ -5317,13 +5565,27 @@ def _manual_compact_hunk(
     new_bounds: Tuple[int, int, int, int],
     old_change: Tuple[int, int],
     new_change: Tuple[int, int],
+    before_profile: Optional[_LineBreakProfile] = None,
+    after_profile: Optional[_LineBreakProfile] = None,
 ) -> Tuple[str, bool]:
     old_window_start, old_core_start, old_core_end, old_window_end = old_bounds
     new_window_start, new_core_start, new_core_end, new_window_end = new_bounds
-    old_start_line = _line_number_at(before, old_window_start)
-    new_start_line = _line_number_at(after, new_window_start)
-    old_count = _line_count_between(before, old_window_start, old_window_end)
-    new_count = _line_count_between(after, new_window_start, new_window_end)
+    if before_profile is None:
+        before_profile = _line_break_profile(before)
+    if after_profile is None:
+        after_profile = _line_break_profile(after)
+    old_start_line = _line_number_at(
+        before, old_window_start, before_profile
+    )
+    new_start_line = _line_number_at(
+        after, new_window_start, after_profile
+    )
+    old_count = _line_count_between(
+        before, old_window_start, old_window_end, before_profile
+    )
+    new_count = _line_count_between(
+        after, new_window_start, new_window_end, after_profile
+    )
     # Unified diff locates a zero-count range after the preceding line.
     old_header_start = old_start_line - 1 if old_count == 0 else old_start_line
     new_header_start = new_start_line - 1 if new_count == 0 else new_start_line
@@ -5341,6 +5603,7 @@ def _manual_compact_hunk(
         old_window_start,
         old_core_start,
         4,
+        profile=before_profile,
     )
     removed, removed_truncated = _take_compact_lines(
         before,
@@ -5349,6 +5612,7 @@ def _manual_compact_hunk(
         24,
         focus_start=old_change[0],
         focus_end=old_change[1],
+        profile=before_profile,
     )
     added, added_truncated = _take_compact_lines(
         after,
@@ -5357,12 +5621,14 @@ def _manual_compact_hunk(
         24,
         focus_start=new_change[0],
         focus_end=new_change[1],
+        profile=after_profile,
     )
     suffix, suffix_truncated = _take_compact_lines(
         after,
         new_core_end,
         new_window_end,
         4,
+        profile=after_profile,
     )
     rendered.extend(" " + line for line in prefix)
 
@@ -5412,17 +5678,21 @@ def generate_compact_diff(
     prefix = _common_prefix_length(before, after)
     suffix = _common_suffix_length(before, after, prefix)
     compact_context = max(0, min(context, 2))
+    before_profile = _line_break_profile(before)
+    after_profile = _line_break_profile(after)
     old_bounds = _compact_window_bounds(
         before,
         prefix,
         len(before) - suffix,
         compact_context,
+        before_profile,
     )
     new_bounds = _compact_window_bounds(
         after,
         prefix,
         len(after) - suffix,
         compact_context,
+        after_profile,
     )
     old_window_start, _old_core_start, _old_core_end, old_window_end = old_bounds
     new_window_start, _new_core_start, _new_core_end, new_window_end = new_bounds
@@ -5431,8 +5701,12 @@ def generate_compact_diff(
         + new_window_end - new_window_start
     )
     input_lines = (
-        _line_count_between(before, old_window_start, old_window_end)
-        + _line_count_between(after, new_window_start, new_window_end)
+        _line_count_between(
+            before, old_window_start, old_window_end, before_profile
+        )
+        + _line_count_between(
+            after, new_window_start, new_window_end, after_profile
+        )
     )
 
     if (
@@ -5447,12 +5721,18 @@ def generate_compact_diff(
             new_bounds,
             (prefix, len(before) - suffix),
             (prefix, len(after) - suffix),
+            before_profile=before_profile,
+            after_profile=after_profile,
         )
 
     old_lines = before[old_window_start:old_window_end].splitlines()
     new_lines = after[new_window_start:new_window_end].splitlines()
-    old_base = _line_number_at(before, old_window_start)
-    new_base = _line_number_at(after, new_window_start)
+    old_base = _line_number_at(
+        before, old_window_start, before_profile
+    )
+    new_base = _line_number_at(
+        after, new_window_start, after_profile
+    )
     diff = difflib.unified_diff(
         old_lines,
         new_lines,
@@ -6662,14 +6942,15 @@ def _is_cross_device_error(exc: OSError) -> bool:
 
 
 def _replace_file(src: str, dst: str) -> None:
-    """Replace *dst* with *src*, tolerating cross-device staging.
+    """Replace *dst* with *src* only when the final rename stays atomic.
 
     ``os.replace`` is atomic but fails across filesystems. When the staging
     temp file (kept in the sandbox tmp dir) and the target live on different
     volumes we first try to re-stage beside the target so the final replace
-    stays atomic; if the target directory cannot hold a new file (e.g. a
-    write-protected sandbox) we fall back to copy + delete, which is correct
-    but not atomic. Anything other than a cross-device error is re-raised.
+    stays atomic. If the target directory cannot hold a new file (e.g. a
+    write-protected sandbox), the original target must stay unchanged, so
+    this fails closed instead of falling back to a non-atomic copy. Anything
+    other than a cross-device error is re-raised.
     """
     try:
         os.replace(src, dst)
@@ -6697,7 +6978,7 @@ def _replace_file(src: str, dst: str) -> None:
         os.replace(stage, dst)
         stage = ""
         staged = True
-    except OSError:
+    except OSError as exc:
         if fd != -1:
             try:
                 os.close(fd)
@@ -6710,6 +6991,11 @@ def _replace_file(src: str, dst: str) -> None:
             except OSError:
                 pass
             stage = ""
+        fail(
+            f"failed to atomically replace file {dst}: "
+            "cannot stage the replacement beside the target "
+            f"({exc})"
+        )
     finally:
         if fd != -1:
             try:
@@ -6729,25 +7015,35 @@ def _replace_file(src: str, dst: str) -> None:
             pass
         return
 
-    shutil.move(src, dst)
-
 
 def resolve_remove_path(path_value: str, workspace_root_value: Optional[str]) -> Tuple[Path, Path]:
     """Resolve a regular file that is contained by an explicit workspace root."""
     if not workspace_root_value:
         fail("remove-file requires --workspace-root")
-    root = Path(workspace_root_value).resolve()
+    try:
+        root = Path(workspace_root_value).resolve()
+    except (OSError, ValueError) as exc:
+        fail(
+            f"invalid workspace root path {workspace_root_value!r}: {exc}"
+        )
     if not root.exists():
         fail(f"workspace root not found: {root}")
     if not root.is_dir():
         fail(f"workspace root is not a directory: {root}")
 
     candidate = Path(path_value)
-    if not os.path.lexists(candidate):
+    try:
+        candidate_exists = os.path.lexists(candidate)
+    except (OSError, ValueError) as exc:
+        fail(f"invalid remove-file path {path_value!r}: {exc}")
+    if not candidate_exists:
         fail(f"file not found: {candidate}")
     if candidate.is_symlink():
         fail("remove-file refuses symbolic links")
-    path = candidate.resolve()
+    try:
+        path = candidate.resolve()
+    except (OSError, ValueError) as exc:
+        fail(f"invalid remove-file target path {path_value!r}: {exc}")
     if not path.is_file():
         fail(f"not a regular file: {path}")
     try:
@@ -6759,14 +7055,37 @@ def resolve_remove_path(path_value: str, workspace_root_value: Optional[str]) ->
 
 def resolve_create_path(path_value: str) -> Path:
     """Validate a new-file target without creating parent directories."""
-    path = Path(path_value)
-    if os.path.lexists(path):
+    try:
+        path = Path(path_value)
+        exists = os.path.lexists(path)
+    except (OSError, ValueError) as exc:
+        fail(f"invalid create target path {path_value!r}: {exc}")
+    if exists:
         _fail_file_already_exists(path)
     parent = path.parent
-    if not parent.exists():
+    try:
+        parent_exists = parent.exists()
+        parent_is_dir = parent.is_dir()
+    except (OSError, ValueError) as exc:
+        fail(f"invalid create target directory {parent}: {exc}")
+    if not parent_exists:
         fail(f"parent directory not found: {parent}")
-    if not parent.is_dir():
+    if not parent_is_dir:
         fail(f"parent path is not a directory: {parent}")
+    max_name = 255
+    pathconf = getattr(os, "pathconf", None)
+    if pathconf is not None:
+        try:
+            max_name = int(pathconf(str(parent), "PC_NAME_MAX"))
+        except (OSError, ValueError):
+            max_name = 255
+        if max_name <= 0:
+            max_name = 255
+    if len(path.name) > max_name:
+        fail(
+            f"invalid create target path {path!r}: file name exceeds "
+            f"{max_name} characters"
+        )
     return path
 
 
@@ -6780,6 +7099,8 @@ def exclusive_create(path: Path, data: bytes) -> None:
             created = True
         except FileExistsError:
             _fail_file_already_exists(path)
+        except (OSError, ValueError) as open_exc:
+            fail(f"failed to create file {path}: {open_exc}")
         with os.fdopen(fd, "wb") as handle:
             fd = -1
             handle.write(data)
@@ -6814,6 +7135,7 @@ def atomic_replace(
     fd = -1
     tmp_name = ""
     backup_name = None
+    completed = False
     try:
         # Prefer staging beside the target. This keeps the final replace atomic
         # and avoids writing the complete output twice when system temp is on a
@@ -6853,18 +7175,30 @@ def atomic_replace(
         _replace_file(tmp_name, str(path))
         tmp_name = ""
         fsync_directory(directory)
+        completed = True
         return backup_name
     except OSError:
         _invalidate_fs_capability(str(path))
         raise
     finally:
+        cleanup_errors: List[str] = []
         if fd != -1:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError as exc:
+                cleanup_errors.append(f"close({fd}): {exc}")
         if tmp_name:
             try:
                 os.unlink(tmp_name)
             except FileNotFoundError:
                 pass
+            except OSError as exc:
+                cleanup_errors.append(f"unlink {tmp_name}: {exc}")
+        if cleanup_errors and completed:
+            fail(
+                "failed to clean up staging file after write: "
+                + "; ".join(cleanup_errors)
+            )
 
 
 def load_batch_operations(args: argparse.Namespace) -> Tuple[List[Dict[str, Any]], Optional[Path]]:
@@ -7095,6 +7429,19 @@ def load_request_payload(args: argparse.Namespace) -> Dict[str, Any]:
     return normalize_request_payload(payload, request_name)
 
 
+_STRUCTURED_MAX_FILE_BYTES = 128 * 1024 * 1024
+_TRANSACTION_LINE_ENDINGS = frozenset(("preserve", "lf", "crlf", "cr"))
+
+
+def _validate_structured_max_bytes(value: Any, label: str) -> int:
+    """Validate a structured byte limit without accepting bools or strings."""
+    if type(value) is not int or value <= 0:
+        fail(f"{label} must be a positive integer")
+    if value > _STRUCTURED_MAX_FILE_BYTES:
+        fail(f"{label} must be at most {_STRUCTURED_MAX_FILE_BYTES}")
+    return value
+
+
 def request_item_args(
     parent: argparse.Namespace,
     item: Dict[str, Any],
@@ -7105,6 +7452,11 @@ def request_item_args(
     file_value = item.get("file")
     if not isinstance(file_value, str) or not file_value:
         fail("each transaction file request requires a non-empty file")
+    if "\x00" in file_value:
+        fail(
+            "invalid transaction file path: "
+            f"{file_value!r} contains a NUL byte"
+        )
     action = str(item.get("action", item.get("command", ""))).replace("_", "-")
     has_text = "text" in item
     has_operations = "operations" in item or "ops" in item
@@ -7125,9 +7477,23 @@ def request_item_args(
     child.backup_dir = None
     child.follow_symlink = bool(item.get("followSymlink", False))
     child.expected_sha256 = item.get("expectedSha256")
-    child.encoding = item.get("inputEncoding", "auto")
+    input_encoding = item.get("inputEncoding", "auto")
+    if action in ("edit", "batch") and not isinstance(input_encoding, str):
+        fail(
+            f"transaction inputEncoding for {file_value} must be a string"
+        )
+    child.encoding = input_encoding
     child.to_encoding = item.get("encoding", item.get("toEncoding", "preserve"))
-    child.to_line_ending = item.get("lineEnding", "preserve")
+    line_ending = item.get("lineEnding", "preserve")
+    if (
+        not isinstance(line_ending, str)
+        or line_ending not in _TRANSACTION_LINE_ENDINGS
+    ):
+        fail(
+            f"transaction lineEnding for {file_value} must be one of: "
+            + ", ".join(sorted(_TRANSACTION_LINE_ENDINGS))
+        )
+    child.to_line_ending = line_ending
     child.final_newline = item.get("finalNewline", "preserve")
     child.trim_trailing_whitespace = bool(item.get("trimTrailingWhitespace", False))
     child.force_write = bool(item.get("forceWrite", False))
@@ -7237,7 +7603,13 @@ def run_stat_many_payload(
         )
         child.expected_sha256 = options.get("expectedSha256")
         child.follow_symlink = bool(options.get("followSymlink", False))
-        child.max_bytes = int(options.get("maxBytes", args.max_bytes))
+        if "maxBytes" in options:
+            child.max_bytes = _validate_structured_max_bytes(
+                options["maxBytes"],
+                f"stat-many file request {index} maxBytes",
+            )
+        else:
+            child.max_bytes = args.max_bytes
         child._fs_capability_cache = capability_cache
         try:
             results.append(run(child))
@@ -7589,8 +7961,8 @@ def prepare_transaction_payload(
     lock_paths: List[str] = []
     for file_index, item in enumerate(items, start=1):
         child = request_item_args(args, item, True)
-        requested_path = os.path.abspath(child.file)
         try:
+            requested_path = os.path.abspath(child.file)
             if child.command == "create":
                 target = resolve_create_path(
                     requested_path
@@ -7655,6 +8027,15 @@ def prepare_transaction_payload(
             setattr(exc, "_diagnostic_file", child.file)
             setattr(exc, "_diagnostic_command", "transaction")
             raise
+        except (OSError, ValueError) as exc:
+            error = SafeEditError(
+                "failed to resolve transaction file path "
+                f"{child.file}: {exc}"
+            )
+            setattr(error, "_diagnostic_file_index", file_index)
+            setattr(error, "_diagnostic_file", child.file)
+            setattr(error, "_diagnostic_command", "transaction")
+            raise error from exc
 
     plans: List[PreparedFilePlan] = []
     input_bytes = 0
@@ -7677,6 +8058,15 @@ def prepare_transaction_payload(
             setattr(exc, "_diagnostic_file", child.file)
             setattr(exc, "_diagnostic_command", "transaction")
             raise
+        except (OSError, ValueError) as exc:
+            error = SafeEditError(
+                "failed to prepare transaction file "
+                f"{child.file}: {exc}"
+            )
+            setattr(error, "_diagnostic_file_index", file_index)
+            setattr(error, "_diagnostic_file", child.file)
+            setattr(error, "_diagnostic_command", "transaction")
+            raise error from exc
 
         raw_plan = getattr(child, "_transaction_plan", None)
         if not isinstance(raw_plan, dict):
@@ -10950,6 +11340,20 @@ def commit_prepared_transaction(
 
                 if reconciled_install:
                     publish_conflict = False
+                try:
+                    setattr(
+                        cause,
+                        "_transaction_publish_conflict",
+                        bool(publish_conflict),
+                    )
+                    if publish_conflict:
+                        setattr(
+                            cause,
+                            "_diagnostic_error_type",
+                            "transaction_conflict",
+                        )
+                except BaseException:
+                    pass
                 rollback_conflicts: List[str] = []
                 if publish_conflict:
                     try:
@@ -11166,10 +11570,9 @@ def run_transaction_payload(
             )
         args.fuzzy_workers = workers
     if "maxBytes" in payload:
-        max_bytes = payload["maxBytes"]
-        if type(max_bytes) is not int or max_bytes <= 0:
-            fail("transaction maxBytes must be a positive integer")
-        args.max_bytes = max_bytes
+        args.max_bytes = _validate_structured_max_bytes(
+            payload["maxBytes"], "transaction maxBytes"
+        )
     for key, attribute in (
         ("lockTimeout", "lock_timeout"),
         ("lockStaleSeconds", "lock_stale_seconds"),
@@ -11364,6 +11767,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _remove_target_stat(path: Path, stage: str) -> os.stat_result:
+    try:
+        return path.stat()
+    except OSError as exc:
+        fail(f"failed to stat remove-file target {path} {stage}: {exc}")
+
+
 def run_remove_file(args: argparse.Namespace) -> Dict[str, Any]:
     """Remove one verified regular file inside an explicit workspace root."""
     if args.follow_symlink:
@@ -11383,7 +11793,7 @@ def run_remove_file(args: argparse.Namespace) -> Dict[str, Any]:
 
     path, root = resolve_remove_path(args.file, args.workspace_root)
     cap = _cached_fs_capability(args, str(path))
-    if not cap["directoryWritable"]:
+    if not cap["directoryWritable"] and not args.dry_run:
         fail(f"target directory is not writable: {path.parent}")
 
     lock_context = NullLock() if args.no_lock or args.dry_run else FileLock(
@@ -11391,9 +11801,9 @@ def run_remove_file(args: argparse.Namespace) -> Dict[str, Any]:
     )
     with lock_context:
         path, root = resolve_remove_path(str(path), str(root))
-        before_stat = path.stat()
+        before_stat = _remove_target_stat(path, "before verification")
         original = read_target(path, args.max_bytes)
-        after_stat = path.stat()
+        after_stat = _remove_target_stat(path, "after verification")
         before_identity = (
             before_stat.st_dev,
             before_stat.st_ino,
@@ -11440,7 +11850,7 @@ def run_remove_file(args: argparse.Namespace) -> Dict[str, Any]:
         if args.dry_run:
             return summary
 
-        final_stat = path.stat()
+        final_stat = _remove_target_stat(path, "before removal")
         final_identity = (
             final_stat.st_dev,
             final_stat.st_ino,
@@ -11449,7 +11859,10 @@ def run_remove_file(args: argparse.Namespace) -> Dict[str, Any]:
         )
         if final_identity != after_identity:
             fail("file changed after remove-file verification")
-        path.unlink()
+        try:
+            path.unlink()
+        except OSError as exc:
+            fail(f"failed to remove file {path}: {exc}")
         fsync_directory(path.parent)
         if os.path.lexists(path):
             fail("post-remove verification failed: target still exists")
@@ -11471,7 +11884,7 @@ def run_create(args: argparse.Namespace) -> Dict[str, Any]:
         fail("--force-write is not applicable to create")
 
     cap = _cached_fs_capability(args, str(path))
-    if not cap["directoryWritable"]:
+    if not cap["directoryWritable"] and not args.dry_run:
         fail(f"target directory is not writable: {path.parent}")
 
     warnings: List[str] = []
@@ -11642,7 +12055,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
 
     # Sandbox capability detection
     cap = _cached_fs_capability(args, str(path))
-    if cap["executionMode"] == "readonly-fallback":
+    if cap["executionMode"] == "readonly-fallback" and not args.dry_run:
         fail(
             "Sandbox does not allow file writes or temp file creation.\n"
             "Suggested actions:\n"
@@ -11971,6 +12384,127 @@ def _match_error_context(
     return old, text
 
 
+_INTERNAL_ERROR_DETAIL_MAX_CHARS = 500
+
+
+def _internal_error_message(exc: BaseException) -> str:
+    try:
+        detail = " ".join(str(exc).split())
+    except Exception:
+        detail = ""
+    if len(detail) > _INTERNAL_ERROR_DETAIL_MAX_CHARS:
+        detail = detail[:_INTERNAL_ERROR_DETAIL_MAX_CHARS] + "..."
+    name = type(exc).__name__
+    if detail:
+        return f"internal error ({name}): {detail}"
+    return f"internal error ({name})"
+
+
+def _emit_internal_error(
+    args: argparse.Namespace, exc: BaseException
+) -> None:
+    error = SafeEditError(_internal_error_message(exc))
+    setattr(error, "_diagnostic_error_type", "internal_error")
+    setattr(error, "_diagnostic_dry_run", bool(getattr(args, "dry_run", False)))
+    file_path = getattr(args, "file", "") or ""
+    command = getattr(args, "command", "") or ""
+    if getattr(args, "json", False):
+        try:
+            emit_json_error(error, file_path=file_path, command=command)
+        except Exception:
+            _write_json_line(
+                sys.stdout,
+                {
+                    "ok": False,
+                    "error": {
+                        "type": "internal_error",
+                        "message": "internal error while serializing failure",
+                    },
+                    "file": str(file_path),
+                    "command": str(command),
+                    "changed": 0,
+                    "operations": [],
+                    "dryRun": bool(getattr(args, "dry_run", False)),
+                    "written": False,
+                    "skipped": False,
+                },
+            )
+    else:
+        print(f"safe-edit: {error}", file=sys.stderr)
+
+
+def _emit_safe_edit_error_json(
+    args: argparse.Namespace, exc: SafeEditError
+) -> None:
+    # When --json is active, emit structured JSON error for Agent consumption
+    file_path = args.file if hasattr(args, 'file') else ""
+    command = args.command if hasattr(args, 'command') else ""
+
+    # For match-related errors, read file and provide structured recovery info
+    error_type = classify_error_type(str(exc))
+    old = ""
+    text = ""
+    lock_info = None
+
+    if error_type in ("match_not_found", "match_ambiguous", "match_count_mismatch"):
+        old, text = _match_error_context(
+            exc,
+            args,
+            file_path,
+            command,
+        )
+
+    elif error_type == "lock_error":
+        # Try to read lock file for structured recovery info
+        try:
+            target_name = Path(file_path).name if file_path else ""
+            lock_key = _get_lock_key(file_path)
+            lock_path = _get_lock_dir() / f"{lock_key}.lock"
+            snapshot = _read_lock_snapshot(lock_path)
+            pid = None
+            lock_time = None
+            if snapshot is not None and snapshot.complete:
+                pid = snapshot.pid
+                try:
+                    content = snapshot.payload.decode(
+                        "utf-8", errors="strict"
+                    )
+                except UnicodeDecodeError:
+                    content = ""
+                for field in content.split():
+                    if field.startswith("time="):
+                        try:
+                            candidate = float(
+                                field.split("=", 1)[1]
+                            )
+                        except ValueError:
+                            continue
+                        if math.isfinite(candidate):
+                            lock_time = candidate
+                        break
+            lock_age = None
+            if lock_time is not None:
+                lock_age = round(time.time() - lock_time, 1)
+            lock_info = {"targetFile": target_name}
+            if pid is not None:
+                lock_info["lockPid"] = pid
+            if lock_age is not None:
+                lock_info["lockAgeSeconds"] = lock_age
+        except Exception:
+            # Lock file may have been deleted by a concurrent process
+            target_name = Path(file_path).name if file_path else ""
+            lock_info = {"targetFile": target_name}
+
+    emit_json_error(
+        exc,
+        file_path=file_path,
+        command=command,
+        old=old,
+        text=text,
+        lock_info=lock_info,
+    )
+
+
 def main(argv: List[str]) -> int:
     _configure_stdio_for_json_transport()
     parser = build_parser()
@@ -11982,75 +12516,15 @@ def main(argv: List[str]) -> int:
         return 0
     except SafeEditError as exc:
         if args.json:
-            # When --json is active, emit structured JSON error for Agent consumption
-            file_path = args.file if hasattr(args, 'file') else ""
-            command = args.command if hasattr(args, 'command') else ""
-
-            # For match-related errors, read file and provide structured recovery info
-            error_type = classify_error_type(str(exc))
-            old = ""
-            text = ""
-            lock_info = None
-
-            if error_type in ("match_not_found", "match_ambiguous", "match_count_mismatch"):
-                old, text = _match_error_context(
-                    exc,
-                    args,
-                    file_path,
-                    command,
-                )
-
-            elif error_type == "lock_error":
-                # Try to read lock file for structured recovery info
-                try:
-                    target_name = Path(file_path).name if file_path else ""
-                    lock_key = _get_lock_key(file_path)
-                    lock_path = _get_lock_dir() / f"{lock_key}.lock"
-                    snapshot = _read_lock_snapshot(lock_path)
-                    pid = None
-                    lock_time = None
-                    if snapshot is not None and snapshot.complete:
-                        pid = snapshot.pid
-                        try:
-                            content = snapshot.payload.decode(
-                                "utf-8", errors="strict"
-                            )
-                        except UnicodeDecodeError:
-                            content = ""
-                        for field in content.split():
-                            if field.startswith("time="):
-                                try:
-                                    candidate = float(
-                                        field.split("=", 1)[1]
-                                    )
-                                except ValueError:
-                                    continue
-                                if math.isfinite(candidate):
-                                    lock_time = candidate
-                                break
-                    lock_age = None
-                    if lock_time is not None:
-                        lock_age = round(time.time() - lock_time, 1)
-                    lock_info = {"targetFile": target_name}
-                    if pid is not None:
-                        lock_info["lockPid"] = pid
-                    if lock_age is not None:
-                        lock_info["lockAgeSeconds"] = lock_age
-                except Exception:
-                    # Lock file may have been deleted by a concurrent process
-                    target_name = Path(file_path).name if file_path else ""
-                    lock_info = {"targetFile": target_name}
-
-            emit_json_error(
-                exc,
-                file_path=file_path,
-                command=command,
-                old=old,
-                text=text,
-                lock_info=lock_info,
-            )
+            try:
+                _emit_safe_edit_error_json(args, exc)
+            except Exception as emit_exc:
+                _emit_internal_error(args, emit_exc)
         else:
             print(f"safe-edit: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        _emit_internal_error(args, exc)
         return 2
 
 

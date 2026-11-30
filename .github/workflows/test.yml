@@ -11,6 +11,7 @@ jobs:
   safe-edit:
     name: safe-edit (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -27,10 +28,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
       - run: python -m py_compile skills/safe-edit/safe_edit.py
       - run: python -m unittest discover -s tests -v
       - name: Install package
         run: python -m pip install .
+      - name: Check installed dependencies
+        run: python -m pip check
       - name: Installed package import smoke
         run: python -c "import safe_edit; from safe_edit_mcp import server; print(safe_edit.__file__, server.SERVER_VERSION)"
       - name: safe-edit console smoke
@@ -46,3 +50,37 @@ jobs:
         if: ${{ matrix.python-version == '3.x' }}
         timeout-minutes: 2
         run: python tests/perf/benchmark.py --sizes-mib 0.02 --iterations 1 --warmups 0 --context-matches 20 --batch-operations 8 --mcp-files 2 --json
+
+  package:
+    name: built distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+          cache: pip
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install build
+          python -m build
+      - name: Wheel install smoke
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel"
+          "$RUNNER_TEMP/wheel/bin/python" -m pip install dist/*.whl
+          "$RUNNER_TEMP/wheel/bin/python" -m pip check
+          "$RUNNER_TEMP/wheel/bin/python" -c "from safe_edit_mcp import server; print(server.SERVER_VERSION)"
+          "$RUNNER_TEMP/wheel/bin/safe-edit" --version
+          "$RUNNER_TEMP/wheel/bin/safe-edit" preflight --json
+          "$RUNNER_TEMP/wheel/bin/safe-edit-mcp" --version
+          "$RUNNER_TEMP/wheel/bin/python" -c "import json, os, subprocess; executable = os.path.join(os.environ['RUNNER_TEMP'], 'wheel', 'bin', 'safe-edit-mcp'); home = os.path.join(os.environ['RUNNER_TEMP'], 'doctor-home'); project = os.path.join(os.environ['RUNNER_TEMP'], 'doctor-project'); os.makedirs(home); os.makedirs(project); completed = subprocess.run([executable, 'doctor', '--json', '--no-handshake', '--home', home, '--project-dir', project, '--skill-dir', 'skills/safe-edit'], text=True, capture_output=True, check=True, timeout=20); report = json.loads(completed.stdout); copy = next(item for item in report['skillCopies'] if item['exists']); assert report['ok']; assert copy['docsVerifiable'] is False; assert copy['docsMatch'] is None; assert any(item['code'] == 'skill_docs_unverifiable' for item in report['warnings'])"
+      - name: Sdist install smoke
+        run: |
+          python -m venv "$RUNNER_TEMP/sdist"
+          "$RUNNER_TEMP/sdist/bin/python" -m pip install dist/*.tar.gz
+          "$RUNNER_TEMP/sdist/bin/python" -m pip check
+          "$RUNNER_TEMP/sdist/bin/python" -c "from safe_edit_mcp import server; print(server.SERVER_VERSION)"
+          "$RUNNER_TEMP/sdist/bin/safe-edit" --version
+          "$RUNNER_TEMP/sdist/bin/safe-edit-mcp" --version

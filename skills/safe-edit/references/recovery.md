@@ -73,5 +73,7 @@ first.
 When publish, inspection, rollback, or finalization state cannot be proven,
 recovery retains stage and quarantine artifacts and does not intentionally
 delete unverified or unknown objects. Inspect `written`, `rolledBack`,
-`partialWrite`, `rollbackConflict`, `rollbackErrors`, and `cleanupWarnings`.
-`crashAtomic` is `false`; never assume crash-atomicity.
+`partialWrite`, `rollbackConflict`, `publishConflict`, `rollbackErrors`, and `cleanupWarnings`.
+For `transaction_conflict`, re-stat and review before retrying. A confirmed
+`hash_mismatch` keeps its current-hash recovery fields even if `publishConflict`
+is also true. `crashAtomic` is `false`; never assume crash-atomicity.

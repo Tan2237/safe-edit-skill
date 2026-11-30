@@ -6,6 +6,8 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -32,6 +34,58 @@ server = _load_server()
 ToolInputError = server.execute_tool.__globals__["ToolInputError"]
 ToolExecutionError = server.execute_tool.__globals__["ToolExecutionError"]
 implementation = sys.modules[server.execute_tool.__module__]
+
+
+def _load_benchmark():
+    benchmark_path = REPO_ROOT / "tests" / "perf" / "benchmark.py"
+    spec = importlib.util.spec_from_file_location(
+        "safe_edit_benchmark_test", benchmark_path
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("unable to load benchmark")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeBenchmarkStdout:
+    def __init__(self, lines=(), block_if_empty=True):
+        self._lines = list(lines)
+        self._block_if_empty = block_if_empty
+        self.closed = False
+        self.released = threading.Event()
+
+    def __iter__(self):
+        if not self._lines and self._block_if_empty:
+            self.released.wait(5)
+            return iter(())
+        return iter(self._lines)
+
+    def close(self):
+        self.closed = True
+        self.released.set()
+
+
+class _FakeBenchmarkProcess:
+    def __init__(self, stdout):
+        self.stdout = stdout
+        self.stdin = io.StringIO()
+        self.killed = False
+        self._returncode = None
+
+    def poll(self):
+        return self._returncode
+
+    def kill(self):
+        self.killed = True
+        self._returncode = -9
+        self.stdout.close()
+
+    def wait(self, timeout=None):
+        if self._returncode is None:
+            self._returncode = 0
+        self.stdout.close()
+        return self._returncode
 
 
 def _initialize_params(protocol_version="2025-11-25"):
@@ -3013,11 +3067,36 @@ class SafeEditMcpTests(unittest.TestCase):
 
     def test_large_tool_failure_uses_bounded_compatibility_text(self):
         marker = "failure-marker-"
+        expected_sha256 = "a" * 64
         error = ToolExecutionError(
-            marker + "x" * implementation.MAX_COMPAT_TEXT_BYTES
+            marker + "x" * implementation.MAX_COMPAT_TEXT_BYTES,
+            details={
+                "failureClass": "RETRYABLE",
+                "rootCause": "indentation_difference",
+                "statRequired": False,
+                "transactionIdConsumed": True,
+                "partialWrite": False,
+                "rolledBack": True,
+                "rollbackConflict": False,
+                "recommendedAction": {
+                    "type": "retry",
+                    "confidence": 0.9,
+                    "note": "x" * implementation.MAX_COMPAT_TEXT_BYTES,
+                },
+                "retryStrategy": {
+                    "expectedSha256": expected_sha256,
+                    "autoMatch": True,
+                    "autoEolMatch": True,
+                    "argumentsPatch": {
+                        "autoMatch": True,
+                        "blob": "x" * implementation.MAX_COMPAT_TEXT_BYTES,
+                    },
+                },
+            },
         )
         result = implementation._tool_failure(error, "safe_edit_transaction")
         compatibility = json.loads(result["content"][0]["text"])
+        text = result["content"][0]["text"]
 
         self.assertTrue(result["isError"])
         self.assertTrue(compatibility["truncated"])
@@ -3025,9 +3104,116 @@ class SafeEditMcpTests(unittest.TestCase):
             compatibility["compatibilityTextLimitBytes"],
             implementation.MAX_COMPAT_TEXT_BYTES,
         )
-        self.assertNotIn(marker, result["content"][0]["text"])
-        self.assertIn(marker, result["structuredContent"]["error"]["message"])
-        self.assertLess(len(result["content"][0]["text"]), 1024)
+        self.assertNotIn(marker, text)
+        self.assertNotIn("argumentsPatch", text)
+        self.assertTrue(compatibility["error"]["messageOmitted"])
+        self.assertEqual(
+            compatibility["error"]["messageChars"],
+            len(marker) + implementation.MAX_COMPAT_TEXT_BYTES,
+        )
+        self.assertIn(
+            marker, result["structuredContent"]["error"]["message"]
+        )
+        self.assertIn(
+            "argumentsPatch",
+            result["structuredContent"]["retryStrategy"],
+        )
+        self.assertEqual(compatibility["failureClass"], "RETRYABLE")
+        self.assertEqual(
+            compatibility["rootCause"], "indentation_difference"
+        )
+        self.assertIs(compatibility["statRequired"], False)
+        self.assertIs(compatibility["transactionIdConsumed"], True)
+        self.assertIs(compatibility["partialWrite"], False)
+        self.assertIs(compatibility["rolledBack"], True)
+        self.assertIs(compatibility["rollbackConflict"], False)
+        self.assertEqual(
+            compatibility["recommendedAction"],
+            {"type": "retry", "confidence": 0.9},
+        )
+        self.assertEqual(
+            compatibility["retryStrategy"],
+            {
+                "expectedSha256": expected_sha256,
+                "autoMatch": True,
+                "autoEolMatch": True,
+            },
+        )
+        self.assertLess(len(text), 1024)
+        self.assertLess(
+            len(text.encode("utf-8")),
+            implementation.MAX_COMPAT_TEXT_BYTES,
+        )
+
+    def test_large_tool_failure_keeps_short_error_message(self):
+        error = ToolExecutionError(
+            "short failure",
+            reason="content_not_found",
+            details={
+                "failureClass": "USER_INPUT",
+                "rootCause": "content_not_found",
+                "recommendedAction": {
+                    "type": "ask_user",
+                    "confidence": 0.7,
+                    "note": "x" * implementation.MAX_COMPAT_TEXT_BYTES,
+                },
+                "blob": "x" * implementation.MAX_COMPAT_TEXT_BYTES,
+            },
+        )
+        result = implementation._tool_failure(error, "safe_edit_stat")
+        compatibility = json.loads(result["content"][0]["text"])
+        text = result["content"][0]["text"]
+
+        self.assertTrue(compatibility["truncated"])
+        self.assertEqual(compatibility["error"]["message"], "short failure")
+        self.assertEqual(compatibility["error"]["type"], "content_not_found")
+        self.assertEqual(
+            compatibility["error"]["reason"], "content_not_found"
+        )
+        self.assertEqual(compatibility["failureClass"], "USER_INPUT")
+        self.assertEqual(compatibility["rootCause"], "content_not_found")
+        self.assertEqual(
+            compatibility["recommendedAction"],
+            {"type": "ask_user", "confidence": 0.7},
+        )
+        self.assertNotIn("blob", text)
+        self.assertIn("blob", result["structuredContent"])
+        self.assertLess(
+            len(text.encode("utf-8")),
+            implementation.MAX_COMPAT_TEXT_BYTES,
+        )
+
+    def test_large_tool_failure_projects_safe_retry_arguments_patch(self):
+        error = ToolExecutionError(
+            "whitespace retry",
+            details={
+                "retryStrategy": {
+                    "flags": ["--auto-match"],
+                    "alternativeFlags": ["--normalize-whitespace"],
+                    "argumentsPatch": {
+                        "autoMatch": True,
+                        "autoEolMatch": False,
+                        "blob": "x" * implementation.MAX_COMPAT_TEXT_BYTES,
+                    },
+                },
+                "blob": "x" * implementation.MAX_COMPAT_TEXT_BYTES,
+            },
+        )
+        result = implementation._tool_failure(error, "safe_edit_transaction")
+        compatibility = json.loads(result["content"][0]["text"])
+        text = result["content"][0]["text"]
+
+        self.assertTrue(compatibility["truncated"])
+        self.assertEqual(
+            compatibility["retryStrategy"],
+            {"autoMatch": True, "autoEolMatch": False},
+        )
+        self.assertNotIn("argumentsPatch", text)
+        self.assertNotIn("alternativeFlags", text)
+        self.assertIn(
+            "argumentsPatch",
+            result["structuredContent"]["retryStrategy"],
+        )
 
     def test_unexpected_tool_exception_is_diagnostic_tool_failure(self):
         stderr = io.StringIO()
@@ -3244,6 +3430,10 @@ class SafeEditMcpTests(unittest.TestCase):
             "written": False,
             "dryRun": True,
             "transactionId": "tx_test",
+            "transactionIdConsumed": False,
+            "statRequired": False,
+            "partialWrite": False,
+            "rolledBack": False,
             "files": [
                 {
                     "file": "large.txt",
@@ -3280,10 +3470,121 @@ class SafeEditMcpTests(unittest.TestCase):
         self.assertIn(marker, preview["diff"])
         self.assertTrue(preview["diffTruncated"])
         self.assertTrue(compatibility["diffBudget"]["truncated"])
+        self.assertIs(compatibility["statRequired"], False)
+        self.assertIs(compatibility["transactionIdConsumed"], False)
+        self.assertIs(compatibility["partialWrite"], False)
+        self.assertIs(compatibility["rolledBack"], False)
+        self.assertEqual(
+            summary["files"][0]["diff"],
+            marker + ("x" * implementation.MAX_COMPAT_TEXT_BYTES),
+        )
         self.assertLess(
             len(result["content"][0]["text"]),
             implementation.MAX_COMPAT_TEXT_BYTES,
         )
+
+    def test_large_stat_many_compatibility_text_keeps_bounded_file_hashes(
+        self,
+    ):
+        files = [
+            {
+                "file": f"/tmp/large-{index}-" + ("p" * 2000),
+                "sha256": f"{index:064x}",
+                "sizeBytes": index * 17,
+                "suggestions": [
+                    "large-stat-suggestion-" + ("x" * 4096)
+                ],
+            }
+            for index in range(80)
+        ]
+        summary = {
+            "ok": True,
+            "command": "stat-many",
+            "file": None,
+            "files": files,
+            "fileCount": len(files),
+            "dryRun": True,
+            "written": False,
+            "skipped": True,
+        }
+
+        result = implementation._tool_result(summary)
+        compatibility = json.loads(result["content"][0]["text"])
+        text = result["content"][0]["text"]
+
+        self.assertIs(result["structuredContent"], summary)
+        self.assertTrue(compatibility["truncated"])
+        self.assertEqual(compatibility["filesTotal"], len(files))
+        self.assertTrue(compatibility["filesTruncated"])
+        self.assertEqual(
+            compatibility["filesReturned"], len(compatibility["files"])
+        )
+        self.assertGreater(len(compatibility["files"]), 0)
+        self.assertLess(len(compatibility["files"]), len(files))
+        preview = compatibility["files"][0]
+        self.assertEqual(preview["sha256"], files[0]["sha256"])
+        self.assertEqual(preview["sizeBytes"], files[0]["sizeBytes"])
+        self.assertTrue(preview["file"].startswith("/tmp/large-0-"))
+        self.assertLessEqual(
+            len(preview["file"]), implementation.MAX_COMPAT_FILE_CHARS + 3
+        )
+        self.assertNotIn("suggestions", text)
+        self.assertNotIn("large-stat-suggestion-", text)
+        self.assertLessEqual(
+            len(
+                json.dumps(
+                    compatibility["files"],
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                ).encode("ascii")
+            ),
+            implementation.MAX_COMPAT_FILES_BYTES,
+        )
+        self.assertLess(
+            len(text.encode("utf-8")),
+            implementation.MAX_COMPAT_TEXT_BYTES,
+        )
+        self.assertEqual(len(summary["files"]), len(files))
+
+    def test_large_stat_compatibility_text_keeps_single_file_hash(self):
+        sha256 = "b" * 64
+        summary = {
+            "ok": True,
+            "file": "/tmp/single-stat-target-" + ("p" * 2000),
+            "command": "stat",
+            "sizeBytes": 12345,
+            "sha256": sha256,
+            "editStrategy": "safe-edit",
+            "suggestions": [
+                "large-stat-suggestion-" + ("x" * 4096)
+            ] * 80,
+            "dryRun": True,
+            "written": False,
+            "skipped": True,
+        }
+
+        result = implementation._tool_result(summary)
+        compatibility = json.loads(result["content"][0]["text"])
+        text = result["content"][0]["text"]
+
+        self.assertIs(result["structuredContent"], summary)
+        self.assertTrue(compatibility["truncated"])
+        self.assertEqual(compatibility["filesTotal"], 1)
+        self.assertFalse(compatibility["filesTruncated"])
+        self.assertEqual(len(compatibility["files"]), 1)
+        preview = compatibility["files"][0]
+        self.assertEqual(preview["sha256"], sha256)
+        self.assertEqual(preview["sizeBytes"], 12345)
+        self.assertTrue(preview["file"].startswith("/tmp/single-stat-target-"))
+        self.assertLessEqual(
+            len(preview["file"]), implementation.MAX_COMPAT_FILE_CHARS + 3
+        )
+        self.assertNotIn("large-stat-suggestion-", text)
+        self.assertLess(
+            len(text.encode("utf-8")),
+            implementation.MAX_COMPAT_TEXT_BYTES,
+        )
+        self.assertEqual(summary["sha256"], sha256)
 
     def test_repository_launcher_reports_package_version(self):
         completed = subprocess.run(
@@ -3319,6 +3620,82 @@ class SafeEditMcpTests(unittest.TestCase):
 
         self.assertEqual(validated, [1, 2, 3])
         self.assertEqual(result["iterations"], 3)
+
+    def test_benchmark_mcp_request_timeout_kills_and_names_method(self):
+        benchmark = _load_benchmark()
+        stdout = _FakeBenchmarkStdout()
+        process = _FakeBenchmarkProcess(stdout)
+        with patch.object(
+            benchmark.subprocess, "Popen", return_value=process
+        ):
+            session = benchmark.McpSession(timeout=0.05)
+        reader = session._reader
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError, "timed out.*initialize"
+            ):
+                session.request("initialize")
+        finally:
+            session.close()
+            session.close()
+
+        self.assertTrue(process.killed)
+        self.assertFalse(reader.is_alive())
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(stdout.closed)
+
+    def test_benchmark_mcp_request_eof_names_method(self):
+        benchmark = _load_benchmark()
+        stdout = _FakeBenchmarkStdout(block_if_empty=False)
+        process = _FakeBenchmarkProcess(stdout)
+        with patch.object(
+            benchmark.subprocess, "Popen", return_value=process
+        ):
+            session = benchmark.McpSession(timeout=5.0)
+        reader = session._reader
+        try:
+            with self.assertRaisesRegex(RuntimeError, "closed.*ping"):
+                session.request("ping")
+        finally:
+            session.close()
+            session.close()
+
+        self.assertFalse(reader.is_alive())
+        self.assertTrue(stdout.closed)
+
+    def test_benchmark_mcp_request_reads_line_and_preserves_wire_bytes(
+        self,
+    ):
+        benchmark = _load_benchmark()
+        response = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"message": "兼容"},
+        }
+        line = json.dumps(response, ensure_ascii=False) + "\n"
+        stdout = _FakeBenchmarkStdout([line])
+        process = _FakeBenchmarkProcess(stdout)
+        with patch.object(
+            benchmark.subprocess, "Popen", return_value=process
+        ):
+            session = benchmark.McpSession(timeout=5.0)
+        reader = session._reader
+        try:
+            parsed, wire_bytes = session.request("ping")
+            written = process.stdin.getvalue()
+        finally:
+            session.close()
+            session.close()
+
+        self.assertEqual(parsed, response)
+        self.assertEqual(wire_bytes, len(line.encode("utf-8")))
+        message = json.loads(written.splitlines()[0])
+        self.assertEqual(message["jsonrpc"], "2.0")
+        self.assertEqual(message["id"], 1)
+        self.assertEqual(message["method"], "ping")
+        self.assertFalse(reader.is_alive())
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(stdout.closed)
 
     def test_benchmark_confirm_does_not_reprepare_across_iterations(self):
         benchmark = REPO_ROOT / "tests" / "perf" / "benchmark.py"

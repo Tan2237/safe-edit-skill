@@ -40,6 +40,26 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _normalized_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    pending_cr = False
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            if pending_cr:
+                chunk = b"\r" + chunk
+                pending_cr = False
+            if chunk.endswith(b"\r"):
+                pending_cr = True
+                chunk = chunk[:-1]
+            digest.update(chunk.replace(b"\r\n", b"\n"))
+    if pending_cr:
+        digest.update(b"\r")
+    return digest.hexdigest()
+
+
 def _line_count(path: Path) -> int:
     try:
         return len(path.read_text(encoding="utf-8", errors="replace").splitlines())
@@ -124,6 +144,7 @@ def _collect_core(
         return {
             "siblingPath": str(CORE_PATH),
             "siblingSha256": None,
+            "comparisonSha256": None,
             "importedPath": None,
             "importedSha256": None,
             "expectedSha256": expect_sha256,
@@ -134,6 +155,7 @@ def _collect_core(
         }, None
 
     core_sha = _sha256(CORE_PATH)
+    core_comparison_sha = _normalized_sha256(CORE_PATH)
     imported_path: Optional[str] = None
     imported_sha: Optional[str] = None
     try:
@@ -168,6 +190,7 @@ def _collect_core(
     return {
         "siblingPath": str(CORE_PATH),
         "siblingSha256": core_sha,
+        "comparisonSha256": core_comparison_sha,
         "importedPath": imported_path,
         "importedSha256": imported_sha,
         "expectedSha256": expect_sha256,
@@ -397,6 +420,36 @@ def _probe_entry(
     return result
 
 
+def _copilot_home(home: Path) -> Path:
+    override = os.environ.get("COPILOT_HOME")
+    if override:
+        return Path(override).expanduser()
+    return home / ".copilot"
+
+
+def _config_targets(home: Path, project_dir: Path) -> List[Dict[str, Any]]:
+    targets: List[Dict[str, Any]] = list(config_targets(home, project_dir))
+    targets.extend(
+        [
+            {
+                "client": "vscode",
+                "scope": "user",
+                "path": _copilot_home(home) / "mcp-config.json",
+                "section": "mcpServers",
+                "shared": False,
+            },
+            {
+                "client": "vscode",
+                "scope": "project",
+                "path": project_dir / ".mcp.json",
+                "section": "mcpServers",
+                "shared": True,
+            },
+        ]
+    )
+    return targets
+
+
 def _collect_configs(
     home: Path,
     project_dir: Path,
@@ -407,7 +460,7 @@ def _collect_configs(
     warnings: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     grouped: Dict[str, Dict[str, Any]] = {}
-    for target in config_targets(home, project_dir):
+    for target in _config_targets(home, project_dir):
         client = str(target["client"])
         target_scope = str(target["scope"])
         if client not in clients:
@@ -445,6 +498,8 @@ def _collect_configs(
             + (["codex-plugin"] if path.name == ".mcp.json" else []),
             "exists": path.is_file(),
             "entryPresent": False,
+            "entrySource": None,
+            "entryEnabled": None,
             "command": None,
             "args": [],
             "commandExists": False,
@@ -494,8 +549,26 @@ def _collect_configs(
             )
             results.append(result)
             continue
-        entry = section.get("safe-edit")
-        if entry is None:
+        native_section = (
+            section.get("servers")
+            if group["section"] == "mcp" and "opencode" in group["clients"]
+            else None
+        )
+        native_present = (
+            isinstance(native_section, dict) and SERVER_NAME in native_section
+        )
+        legacy_present = SERVER_NAME in section
+        if native_present:
+            entry = native_section[SERVER_NAME]
+            entry_source = "native"
+        elif legacy_present:
+            entry = section[SERVER_NAME]
+            entry_source = (
+                "legacy"
+                if group["section"] == "mcp" and "opencode" in group["clients"]
+                else "direct"
+            )
+        else:
             result.update(status="entry_missing")
             warnings.append(
                 _warning(
@@ -507,6 +580,16 @@ def _collect_configs(
             results.append(result)
             continue
         result["entryPresent"] = True
+        result["entrySource"] = entry_source
+        if entry_source == "native" and legacy_present:
+            warnings.append(
+                _warning(
+                    "config_entry_duplicate",
+                    f"{path}: safe-edit is defined in both mcp.servers "
+                    "and mcp; using mcp.servers",
+                    path=str(path),
+                )
+            )
         if not isinstance(entry, dict):
             result.update(status="invalid", error="safe-edit entry is not an object")
             drift.append(
@@ -518,6 +601,49 @@ def _collect_configs(
             )
             results.append(result)
             continue
+        if entry_source == "native":
+            disabled = entry.get("disabled") is True
+        elif entry_source == "legacy":
+            disabled = (
+                entry.get("disabled") is True
+                or entry.get("enabled") is False
+            )
+        else:
+            disabled = False
+        if disabled:
+            result.update(status="disabled", entryEnabled=False)
+            disabled_command = entry.get("command")
+            disabled_args = entry.get("args", [])
+            if isinstance(disabled_command, list) and disabled_command:
+                result["command"] = str(disabled_command[0])
+                result["args"] = [
+                    str(value)
+                    for value in list(disabled_command[1:])
+                    + list(
+                        disabled_args
+                        if isinstance(disabled_args, list)
+                        else []
+                    )
+                ]
+            elif isinstance(disabled_command, str) and disabled_command:
+                result["command"] = disabled_command
+                result["args"] = [
+                    str(value)
+                    for value in (
+                        disabled_args if isinstance(disabled_args, list) else []
+                    )
+                ]
+            warnings.append(
+                _warning(
+                    "config_server_disabled",
+                    f"{path}: safe-edit entry is disabled",
+                    path=str(path),
+                    source=entry_source,
+                )
+            )
+            results.append(result)
+            continue
+        result["entryEnabled"] = True
         command = entry.get("command")
         args = entry.get("args", [])
         if isinstance(command, list):
@@ -645,6 +771,10 @@ def _collect_skill_copies(
     ]
     explicit = {str(path.expanduser().resolve(strict=False)) for path in explicit_dirs}
     candidates: List[Path] = list(defaults) + list(explicit_dirs)
+    current_doc = CORE_PATH.parent / "SKILL.md"
+    current_doc_sha = (
+        _normalized_sha256(current_doc) if current_doc.is_file() else None
+    )
     seen = set()
     results: List[Dict[str, Any]] = []
     for candidate in candidates:
@@ -661,13 +791,20 @@ def _collect_skill_copies(
             "exists": exists,
             "corePath": str(core),
             "coreSha256": None,
+            "coreComparisonSha256": None,
             "skillSha256": None,
+            "skillComparisonSha256": None,
             "version": None,
+            "coreMatches": False,
+            "versionMatches": False,
+            "docsVerifiable": False,
+            "docsMatch": None,
             "matchesCurrent": False,
         }
         if exists and core.is_file():
             try:
                 result["coreSha256"] = _sha256(core)
+                result["coreComparisonSha256"] = _normalized_sha256(core)
             except OSError as error:
                 result["error"] = str(error)
             version_path = path / "safe_edit_mcp" / "__init__.py"
@@ -682,20 +819,35 @@ def _collect_skill_copies(
             skill_doc = path / "SKILL.md"
             if skill_doc.is_file():
                 result["skillSha256"] = _sha256(skill_doc)
-            current_doc = CORE_PATH.parent / "SKILL.md"
-            current_doc_sha = (
-                _sha256(current_doc) if current_doc.is_file() else None
-            )
+                result["skillComparisonSha256"] = _normalized_sha256(skill_doc)
             core_matches = (
-                current_sha is not None and result["coreSha256"] == current_sha
+                current_sha is not None
+                and result["coreComparisonSha256"] == current_sha
             )
             version_matches = result["version"] == __version__
-            docs_match = (
-                current_doc_sha is None
-                or result["skillSha256"] == current_doc_sha
-            )
+            result["coreMatches"] = core_matches
+            result["versionMatches"] = version_matches
+            if current_doc_sha is None:
+                result["docsVerifiable"] = False
+                result["docsMatch"] = None
+                warnings.append(
+                    _warning(
+                        "skill_docs_unverifiable",
+                        f"{path}: {current_doc} is missing; "
+                        "SKILL.md match cannot be verified",
+                        path=str(path),
+                        canonicalPath=str(current_doc),
+                    )
+                )
+            else:
+                result["docsVerifiable"] = True
+                result["docsMatch"] = (
+                    result["skillComparisonSha256"] == current_doc_sha
+                )
             result["matchesCurrent"] = (
-                core_matches and version_matches and docs_match
+                core_matches
+                and version_matches
+                and result["docsMatch"] is True
             )
             if not core_matches:
                 drift.append(
@@ -715,7 +867,7 @@ def _collect_skill_copies(
                         version=result["version"],
                     )
                 )
-            elif not docs_match:
+            elif result["docsMatch"] is False:
                 drift.append(
                     _drift(
                         "skill_docs_mismatch",
@@ -937,7 +1089,7 @@ def _collect_report(
         home,
         project_dir,
         skill_dirs,
-        core_sha,
+        core["comparisonSha256"],
         drift,
         warnings,
     )

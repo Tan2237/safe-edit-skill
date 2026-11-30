@@ -25,12 +25,12 @@
 - 支持 stdin、URL-safe/标准 Base64 和文件三类载荷通道，避免 Windows shell 改写多行代码与特殊字符。
 - 支持 `--dry-run --diff` 预览、`--expected-count` 防误匹配、`--backup` 备份、JSON batch 一次读写多步编辑。
 - **结构化 JSON 错误输出**：`--json` 模式下错误也输出 JSON，包含错误类型分类、根因分析、最近匹配、Agent 恢复协议（`failureClass`、`recommendedAction`、`retryStrategy`）。
-- **匹配级别报告**：成功时在 operations 中报告 `matchStrategy`（exact、ignore-eol、ignore-indent、fuzzy 等）。
+- **匹配级别报告**：成功时在 operations 中报告 `matchStrategy`（exact、ignore-eol、ignore-indent、fuzzy 等）；允许 no-op 但未匹配时报告 `no-match`。
 - **自动容错匹配**：`--auto-match` 精确匹配失败后自动尝试宽松匹配（ignore-eol → ignore-indent → normalize-whitespace），`--fuzzy` 启用模糊匹配。
 - **上下文消歧**：`--context-before` / `--context-after` 辅助多匹配消歧。
 - **SEARCH/REPLACE 输入格式**：`--diff-input`、`--diff-input-file`、`--diff-input-stdin`、`--diff-input-base64` 支持 Agent 友好的 diff 格式输入。
 - 支持备份目录/后缀自定义，以及 stale lock 自动清理。
-- 同目录临时文件写入、原子替换；create/直接单文件写入后以 1 MiB 分块严格比对全部字节和 EOF；诊断 SHA 仅在稳定性复验通过时返回，分块且最多读取 50 MiB；协作锁用于降低并发写入风险。
+- 同目录临时文件写入、原子替换；无法安全替换时失败关闭，不退回可能部分覆盖目标的跨卷复制；create/直接单文件写入后以 1 MiB 分块严格比对全部字节和 EOF；诊断 SHA 仅在稳定性复验通过时返回，分块且最多读取 50 MiB；协作锁用于降低并发写入风险。
 - v2 锁在整个编辑生命周期持有 kernel stripe；legacy marker 继续使用旧 namespace 以兼容 v1，但混跑时仍保留旧协议固有的窄竞态窗口。
 - 如果变换后的字节和原文件完全一致，默认跳过写入，避免无意义的 mtime 和 Git 状态变化。
 - `--explain-match-failure` 匹配失败时显示详细诊断，可视化空白差异。
@@ -69,6 +69,10 @@ uv tool install git+https://github.com/Tan2237/safe-edit-skill.git
 
 - `safe-edit`：原 CLI 回退。
 - `safe-edit-mcp`：常驻 stdio MCP 服务及跨客户端安装器。
+
+该 Python 包提供命令与 MCP 实现，不把 `SKILL.md`/`references` 安装到全局 skill 目录；
+Agent 工作流仍由上面的 Skill 安装方式或 Codex 插件提供。安装版 doctor 无法定位
+canonical 文档时会明确报告“不可验证”并给出 warning，而不是把缺失文档当作匹配。
 
 ```bash
 safe-edit-mcp --version
@@ -168,7 +172,9 @@ CLI 保留为未加载插件时的兼容回退。
 这些客户端都连接同一个 `safe-edit-mcp` stdio 进程；每个客户端或工作区
 只启动一个常驻进程，工具调用不会重复启动 Python。统一安装器只合并
 `safe-edit` 条目，不覆盖其它 MCP 配置；修改已有 JSON 前会创建
-`.safe-edit.bak` 备份。
+`.safe-edit.bak` 备份。备份以独占方式创建、不跟随符号链接，POSIX 权限为 `0600`。
+备份可能包含其它 server 的敏感配置，不应提交或分享；本仓库用 `*.safe-edit.bak*`
+忽略它们，其它项目也应加入等价规则。
 
 ```bash
 # 当前用户；VS Code 需要 code CLI
@@ -199,6 +205,13 @@ safe-edit-mcp install --client cursor --scope user --dry-run --json
 CI 需按客户端文档显式信任工作区。Codex CLI 的用户级配置是
 `~/.codex/config.toml` 的 TOML 表，安装器不写 TOML，Codex 继续使用插件
 marketplace。
+
+doctor 同时识别 OpenCode legacy `mcp.safe-edit` 与原生 V2
+`mcp.servers.safe-edit`，并报告 `disabled`/`enabled: false` 状态；安装器保留仍受
+官方支持的 legacy 写法以兼容旧客户端。VS Code 诊断还会读取用户级
+`$COPILOT_HOME/mcp-config.json`（默认 `~/.copilot/mcp-config.json`）和项目根
+`.mcp.json`，共享配置按路径聚合，不重复握手。skill 比较仅规范化 CRLF/LF，
+输出的原始 SHA-256 不变；真实内容差异仍会报告漂移。
 
 如果目标配置不是有效 JSON（例如含 JSONC 注释），安装器会拒绝重写并保持
 原文件不变，`--dry-run` 也不例外；此时需手工合并 `safe-edit` 条目。
@@ -387,7 +400,7 @@ python skills/safe-edit/safe_edit.py edit --file path/to/file --old "foo" --new 
 python skills/safe-edit/safe_edit.py edit --file path/to/file --old "missing" --new "bar" --json
 ```
 
-错误类型包括：`match_not_found`、`match_ambiguous`、`match_count_mismatch`、`hash_mismatch`、`encoding_error`、`file_error`、`lock_error`、`validation_error`、`format_error`、`unknown`。
+错误类型包括：`match_not_found`、`match_ambiguous`、`match_count_mismatch`、`hash_mismatch`、`transaction_conflict`、`encoding_error`、`file_error`、`lock_error`、`validation_error`、`format_error`、`internal_error`、`unknown`。
 
 stdout/stderr 契约：CLI 把 stdio 固定为 UTF-8——`--json` 结果行经 `sys.stdout.buffer` 以 UTF-8 字节写出（非 ASCII 内容不转义），仅当内容无法以 UTF-8 编码时整行退回 `ensure_ascii=True`；stderr 诊断同样为 UTF-8。宿主经 Git Bash、cmd 或管道捕获时按 UTF-8 解码即可，无需 `PYTHONIOENCODING`。
 
@@ -430,7 +443,7 @@ stdout/stderr 契约：CLI 把 stdio 固定为 UTF-8——`--json` 结果行经 
 | `failureClass` | `RETRYABLE`（可自动重试）、`RE_READ_REQUIRED`（需重新读取文件）、`USER_INPUT`（需用户修正）、`FATAL`（不可恢复） |
 | `rootCause` | 根因分类：`indentation_difference`、`line_ending_difference`、`whitespace_difference`、`context_mismatch`、`count_mismatch`、`content_not_found`、`multiple_matches`、`similar_content_exists` |
 | `closestMatch` | 最接近匹配的位置、片段和相似度（0.0–1.0） |
-| `recommendedAction` | 推荐的恢复动作（`retry`、`re_read_file`、`ask_user`、`stop`）及其置信度 |
+| `recommendedAction` | 推荐的恢复动作（`retry`、`re_read_file`、`re_stat_and_retry`、`ask_user`、`stop`）及其置信度 |
 | `retryStrategy` | 仅 `RETRYABLE` 时返回；`argumentsPatch` 是事务级参数，只能在所有 edit 均有 `expected_count` 时合并到一次 dry-run |
 | `phase` / `failureStage` | 事务匹配失败时标识 prepare 阶段及 target/context_filter；后者再由 `contextField` 指出 before/after |
 | `writeAttempted` | `false` 表示尚未进入写阶段 |
@@ -461,6 +474,11 @@ stdout/stderr 契约：CLI 把 stdio 固定为 UTF-8——`--json` 结果行经 
 ```
 
 `retryStrategy.expectedSha256` 就是文件当前的哈希，可直接作为下一次非删除请求的 `expectedSha256`。文件内容已经变化，重试前应重新核对编辑上下文。
+
+事务 claim/install 的普通外部碰撞返回 `transaction_conflict`、`publishConflict: true`、
+`RE_READ_REQUIRED` 与 `re_stat_and_retry`。若重验已明确是 SHA-256 不匹配，则仍返回
+`hash_mismatch` 及其当前哈希/重试字段，即使同时带有 `publishConflict`，也不会被
+通用事务冲突分类覆盖。
 
 有两个安全例外：
 
@@ -793,8 +811,9 @@ parent/target identity 和输入哈希，再直接写入计划字节，不重跑
 整个 transaction 的 compact diff 另受 240 行、32,000 字符总预算约束，超限时
 通过 `diffBudget`、`diffTruncatedBy`、`diffOmitted` 显式标记。显式
 `diff: true` 的文件在 `structuredContent` 中返回完整 diff，不消耗 compact
-总预算。工具结果超过 256 KiB 时，文本兼容 `content` 仍保留受事务预算约束的
-compact diff 和截断标记，调用方可先审查再确认。
+总预算。工具结果超过 256 KiB 时，文本兼容 `content` 保留关键错误/恢复字段、
+按预算截断的 stat 文件哈希摘要，以及受事务预算约束的 compact diff 和截断标记；
+`structuredContent` 仍是完整结果，调用方可先审查再确认。
 
 每个输出先在已 pin 的父目录内写入随机隐藏 sibling stage，完成全部字节写入、文件
 `fsync` 和内容复验后才进入发布步骤。编辑已有文件时，事务先用 no-replace 操作把
@@ -927,6 +946,7 @@ GitHub Actions 在 Windows、Linux、macOS 上分别运行 Python 3.9 与最新 
 - POSIX 没有可移植的 unlink-by-inode CAS。随机内部 `.txn` 名称的清理不承诺抵御拥有相同目录写权限的 deliberate name hijack；不确定时选择保留 artifact 并报告恢复信息。
 - 无法阻止通过已经打开的可写文件描述符修改 generation，也无法阻止经其它 hardlink 路径修改同一 inode；原子替换通常会生成新文件对象，不保证保留硬链接关系。
 - 直接单文件 `edit`/`batch` 的 atomic replace 依赖协作锁，并不是严格的 basename CAS。需要最强并发检查与冲突安全回滚时应使用 `transaction` / `safe_edit_transaction`。
+- 直接单文件写入若在目标目录外 staging 后遇到跨卷替换，会返回错误并保留原文件，不会用非原子复制覆盖目标；应让目标目录可写或改用同卷临时目录。
 - 仅尽力保留普通权限位，不完整保留 ACL、扩展属性或创建时间。
 - 多文件事务使用冲突安全的 best-effort rollback，并通过状态字段报告部分写入；`crashAtomic` 为 `false`，不保证进程崩溃、断电或跨文件系统时的全局原子性。
 - v2 进程以全生命周期 kernel stripe 保证新版之间互斥；legacy marker 保留旧 namespace，但与 v1 混跑仍有旧协议无法消除的窄竞态窗口。

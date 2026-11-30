@@ -9,10 +9,12 @@ import hashlib
 import json
 import math
 import platform
+import queue
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tracemalloc
 from pathlib import Path
@@ -835,7 +837,7 @@ def add_size_cases(
 
 
 class McpSession:
-    def __init__(self) -> None:
+    def __init__(self, timeout: float = 30.0) -> None:
         self.process = subprocess.Popen(
             [sys.executable, str(REPO_ROOT / "mcp" / "safe_edit_server.py")],
             stdin=subprocess.PIPE,
@@ -846,6 +848,54 @@ class McpSession:
             bufsize=1,
         )
         self.next_id = 0
+        self.timeout = timeout
+        self._closed = False
+        self._lines: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._reader = threading.Thread(
+            target=self._read_lines,
+            name="safe-edit-mcp-reader",
+            daemon=True,
+        )
+        self._reader.start()
+
+    def _read_lines(self) -> None:
+        stdout = self.process.stdout
+        if stdout is None:
+            self._lines.put(None)
+            return
+        try:
+            for line in stdout:
+                self._lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._lines.put(None)
+
+    def _terminate(self) -> None:
+        process = self.process
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _next_line(self, method: str) -> str:
+        try:
+            line = self._lines.get(timeout=self.timeout)
+        except queue.Empty:
+            self._terminate()
+            raise RuntimeError(
+                f"MCP server timed out after {self.timeout:g}s "
+                f"during {method}"
+            ) from None
+        if line is None:
+            self._terminate()
+            raise RuntimeError(f"MCP server closed during {method}")
+        return line
 
     def request(
         self, method: str, params: Optional[Dict[str, Any]] = None
@@ -859,14 +909,17 @@ class McpSession:
         if params is not None:
             message["params"] = params
         assert self.process.stdin is not None
-        assert self.process.stdout is not None
-        self.process.stdin.write(
-            json.dumps(message, ensure_ascii=False) + chr(10)
-        )
-        self.process.stdin.flush()
-        line = self.process.stdout.readline()
-        if not line:
-            raise RuntimeError(f"MCP server closed during {method}")
+        try:
+            self.process.stdin.write(
+                json.dumps(message, ensure_ascii=False) + chr(10)
+            )
+            self.process.stdin.flush()
+        except (OSError, ValueError) as exc:
+            self._terminate()
+            raise RuntimeError(
+                f"MCP server unavailable during {method}: {exc}"
+            ) from exc
+        line = self._next_line(method)
         return json.loads(line), len(line.encode("utf-8"))
 
     def initialize(self) -> tuple:
@@ -891,12 +944,28 @@ class McpSession:
         return result.get("structuredContent") or {}, wire_bytes
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         if self.process.stdin is not None:
-            self.process.stdin.close()
-        try:
-            self.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
+            try:
+                self.process.stdin.close()
+            except (OSError, ValueError):
+                pass
+        process = self.process
+        if process.poll() is None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._terminate()
+        reader = self._reader
+        if reader is not threading.current_thread():
+            reader.join(timeout=5)
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except (OSError, ValueError):
+                pass
 
 
 def add_mcp_cases(results: List[Dict[str, Any]], temp_dir: Path, args: Any) -> None:

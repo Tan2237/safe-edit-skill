@@ -75,10 +75,6 @@ def _get_lock_path(target_file):
 class SafeEditTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="safe-edit-test-"))
-        lock_dir = _get_lock_dir()
-        if lock_dir.exists():
-            for f in lock_dir.glob("*.lock"):
-                f.unlink(missing_ok=True)
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir)
@@ -3131,8 +3127,15 @@ class SafeEditTests(unittest.TestCase):
         )
 
         payload = json.loads(result.stdout)
-        # closestMatch may or may not be present depending on similarity
-        # The key test is that it doesn't crash
+        self.assertEqual(payload["error"]["type"], "match_not_found")
+        self.assertNotIn("closestMatch", payload)
+        self.assertEqual(payload["failureClass"], "USER_INPUT")
+        self.assertEqual(payload["rootCause"], "content_not_found")
+        self.assertEqual(payload["failureReason"], "content_not_found")
+        self.assertEqual(payload["error"]["reason"], "content_not_found")
+        self.assertEqual(payload["recommendedAction"]["type"], "ask_user")
+        self.assertGreater(payload["recommendedAction"]["confidence"], 0)
+        self.assertFalse(payload["written"])
 
     # =========================================================================
     # classify_error_type tests (via --json error output)
@@ -7262,19 +7265,16 @@ value = frozenset({'"', '%', '!', '\\r', '\\n', '`'})"""
         leftovers = [p for p in self.tmpdir.iterdir() if p.name.endswith(".stage")]
         self.assertEqual(leftovers, [])
 
-    def test_replace_file_cross_device_target_dir_unwritable_falls_back(self):
-        """When the target dir cannot hold a stage file, fall back to copy+delete."""
+    def test_replace_file_cross_device_target_dir_unwritable_fails_closed(self):
+        """When the target dir cannot stage, fail closed and keep the target."""
         m = self._import_safe_edit()
         src = self.tmpdir / "src_fallback.txt"
         dst = self.tmpdir / "dst_fallback.txt"
         src.write_bytes(b"new contents\n")
         dst.write_bytes(b"old contents\n")
 
-        real_replace = os.replace
-        real_mkstemp = tempfile.mkstemp
-
         def fake_replace(a, b):
-            # First (direct) replace always crosses devices.
+            # Every replace crosses devices in this sandbox scenario.
             raise OSError(errno.EXDEV, "Invalid cross-device link")
 
         def fake_mkstemp(*args, **kwargs):
@@ -7282,11 +7282,53 @@ value = frozenset({'"', '%', '!', '\\r', '\\n', '`'})"""
             raise OSError(errno.EACCES, "Permission denied")
 
         with patch.object(m.os, "replace", side_effect=fake_replace), \
-                patch.object(m.tempfile, "mkstemp", side_effect=fake_mkstemp):
-            m._replace_file(str(src), str(dst))
+                patch.object(m.tempfile, "mkstemp", side_effect=fake_mkstemp), \
+                patch.object(
+                    m.shutil,
+                    "move",
+                    side_effect=AssertionError("must not use non-atomic move"),
+                ):
+            with self.assertRaises(m.SafeEditError) as ctx:
+                m._replace_file(str(src), str(dst))
 
-        self.assertEqual(dst.read_bytes(), b"new contents\n")
-        self.assertFalse(src.exists())
+        message = str(ctx.exception)
+        self.assertIn(str(dst), message)
+        self.assertIn("Permission denied", message)
+        self.assertEqual(dst.read_bytes(), b"old contents\n")
+        self.assertEqual(src.read_bytes(), b"new contents\n")
+
+    def test_replace_file_copy_failure_preserves_target(self):
+        """A failed staging copy must leave both target and source untouched."""
+        m = self._import_safe_edit()
+        src = self.tmpdir / "src_copy_failure.txt"
+        dst = self.tmpdir / "dst_copy_failure.txt"
+        src.write_bytes(b"new contents\n")
+        dst.write_bytes(b"old contents\n")
+
+        def fake_replace(a, b):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        def fail_copy(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with patch.object(m.os, "replace", side_effect=fake_replace), \
+                patch.object(m.shutil, "copyfileobj", side_effect=fail_copy), \
+                patch.object(
+                    m.shutil,
+                    "move",
+                    side_effect=AssertionError("must not use non-atomic move"),
+                ):
+            with self.assertRaises(m.SafeEditError) as ctx:
+                m._replace_file(str(src), str(dst))
+
+        self.assertIn(str(dst), str(ctx.exception))
+        self.assertIn("No space left on device", str(ctx.exception))
+        self.assertEqual(dst.read_bytes(), b"old contents\n")
+        self.assertEqual(src.read_bytes(), b"new contents\n")
+        leftovers = [
+            p for p in self.tmpdir.iterdir() if p.name.endswith(".stage")
+        ]
+        self.assertEqual(leftovers, [])
 
     def test_replace_file_non_cross_device_error_reraised(self):
         """A permission error (not cross-device) must propagate unchanged."""
@@ -7568,6 +7610,7 @@ value = frozenset({'"', '%', '!', '\\r', '\\n', '`'})"""
 
         payload = m.build_error_payload(ctx.exception, command="transaction")
         self.assertEqual(payload["error"]["type"], "hash_mismatch")
+        self.assertTrue(payload["publishConflict"])
         self.assertEqual(payload["failedFile"]["index"], 1)
         self.assertEqual(
             payload["expectedSha256"], hashlib.sha256(b"alpha\n").hexdigest()
@@ -11805,6 +11848,948 @@ value = frozenset({'"', '%', '!', '\\r', '\\n', '`'})"""
                     missing_text, invalid_expected, "\n"
                 )
             )
+
+    # =========================================================================
+    # Safety regressions for shared locks, atomic replacement, and JSON errors
+    # =========================================================================
+
+    def test_setup_preserves_unrelated_shared_lock_markers(self):
+        sentinel = _get_lock_dir() / (
+            f"shared-lock-sentinel-{os.getpid()}-{self.tmpdir.name}.lock"
+        )
+        sentinel.write_text("sentinel", encoding="utf-8")
+        self.addCleanup(lambda: sentinel.unlink(missing_ok=True))
+        case = SafeEditTests(
+            "test_setup_preserves_unrelated_shared_lock_markers"
+        )
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        self.assertTrue(
+            sentinel.exists(),
+            "SafeEditTests.setUp must not delete unrelated shared locks",
+        )
+
+    def test_atomic_replace_cleanup_failure_does_not_mask_primary_error(self):
+        m = self._import_safe_edit()
+        target = self.tmpdir / "atomic-cleanup-primary.txt"
+        target.write_bytes(b"old\n")
+
+        def fail_chmod(path, mode):
+            raise OSError(errno.EACCES, "injected chmod failure")
+
+        real_unlink = os.unlink
+
+        def fail_unlink(path, *args, **kwargs):
+            if str(path).endswith(".tmp"):
+                raise PermissionError(
+                    errno.EACCES,
+                    "injected unlink failure",
+                    str(path),
+                )
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(m.os, "chmod", side_effect=fail_chmod), \
+                patch.object(m.os, "unlink", side_effect=fail_unlink):
+            with self.assertRaises(OSError) as ctx:
+                m.atomic_replace(target, b"new\n", False, None, ".bak")
+
+        self.assertEqual(ctx.exception.errno, errno.EACCES)
+        self.assertIn("injected chmod failure", str(ctx.exception))
+        self.assertEqual(target.read_bytes(), b"old\n")
+
+    def test_atomic_replace_close_failure_does_not_mask_primary_error(self):
+        m = self._import_safe_edit()
+        target = self.tmpdir / "atomic-cleanup-close.txt"
+        target.write_bytes(b"old\n")
+        captured = []
+        real_close = os.close
+
+        def fail_fdopen(fd, *args, **kwargs):
+            captured.append(fd)
+            raise OSError(errno.EIO, "injected fdopen failure")
+
+        def fail_close(fd):
+            if captured and fd == captured[0]:
+                raise OSError(errno.EBADF, "injected close failure")
+            return real_close(fd)
+
+        try:
+            with patch.object(m.os, "fdopen", side_effect=fail_fdopen), \
+                    patch.object(m.os, "close", side_effect=fail_close):
+                with self.assertRaises(OSError) as ctx:
+                    m.atomic_replace(target, b"new\n", False, None, ".bak")
+        finally:
+            if captured:
+                try:
+                    real_close(captured[0])
+                except OSError:
+                    pass
+
+        self.assertIn("injected fdopen failure", str(ctx.exception))
+        self.assertEqual(target.read_bytes(), b"old\n")
+
+    def test_main_json_reports_unexpected_exception_as_internal_error(self):
+        m = self._import_safe_edit()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        detail = "boom\n" + ("x" * 2000)
+        with patch.object(
+            m, "run", side_effect=ValueError(detail)
+        ), patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+            result = m.main(
+                ["stat", "--file", str(self.tmpdir / "missing.txt"), "--json"]
+            )
+
+        self.assertEqual(result, 2)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["error"]["type"], "internal_error")
+        self.assertIn("ValueError", payload["error"]["message"])
+        self.assertIn("boom xxx", payload["error"]["message"])
+        self.assertLessEqual(len(payload["error"]["message"]), 600)
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_main_does_not_swallow_control_flow_exceptions(self):
+        m = self._import_safe_edit()
+        controls = (KeyboardInterrupt(), SystemExit(3))
+        for control in controls:
+            with self.subTest(control=type(control).__name__):
+                with patch.object(m, "run", side_effect=control):
+                    with self.assertRaises(type(control)):
+                        m.main(
+                            [
+                                "stat",
+                                "--file",
+                                str(self.tmpdir / "control.txt"),
+                                "--json",
+                            ]
+                        )
+
+    def test_transaction_invalid_line_ending_reports_validation_error(self):
+        target = self.tmpdir / "invalid-line-ending.txt"
+        request = self.tmpdir / "invalid-line-ending.json"
+        request.write_text(
+            json.dumps(
+                {
+                    "files": [
+                        {
+                            "file": str(target),
+                            "action": "create",
+                            "text": "content\n",
+                            "encoding": "utf-8",
+                            "lineEnding": "bogus",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        result = self.run_tool(
+            "transaction", "--request-file", request, "--json", expect=2
+        )
+        payload = json.loads(result.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["type"], "validation_error")
+        self.assertIn("lineEnding", payload["error"]["message"])
+        self.assertFalse(target.exists())
+
+    def test_transaction_non_string_input_encoding_reports_validation_error(self):
+        target = self.tmpdir / "input-encoding-type.txt"
+        target.write_bytes(b"alpha\n")
+        request = self.tmpdir / "input-encoding-type.json"
+        request.write_text(
+            json.dumps(
+                {
+                    "files": [
+                        {
+                            "file": str(target),
+                            "action": "edit",
+                            "inputEncoding": 7,
+                            "expectedSha256": hashlib.sha256(
+                                b"alpha\n"
+                            ).hexdigest(),
+                            "operations": [
+                                {
+                                    "op": "edit",
+                                    "old": "alpha",
+                                    "new": "beta",
+                                    "expected_count": 1,
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        result = self.run_tool(
+            "transaction", "--request-file", request, "--json", expect=2
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["error"]["type"], "validation_error")
+        self.assertIn("inputEncoding", payload["error"]["message"])
+        self.assertEqual(target.read_bytes(), b"alpha\n")
+
+    def test_stat_many_invalid_max_bytes_reports_validation_error(self):
+        target = self.tmpdir / "stat-many-max-bytes.txt"
+        target.write_bytes(b"alpha\n")
+        invalid_values = (
+            True,
+            1.5,
+            "1024",
+            0,
+            -1,
+            128 * 1024 * 1024 + 1,
+        )
+        for index, value in enumerate(invalid_values):
+            with self.subTest(value=value):
+                request = self.tmpdir / f"stat-many-max-bytes-{index}.json"
+                request.write_text(
+                    json.dumps(
+                        {
+                            "files": [
+                                {
+                                    "file": str(target),
+                                    "maxBytes": value,
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                result = self.run_tool(
+                    "stat-many",
+                    "--request-file",
+                    request,
+                    "--json",
+                    expect=2,
+                )
+                payload = json.loads(result.stdout)
+                self.assertEqual(
+                    payload["error"]["type"], "validation_error"
+                )
+                self.assertIn("maxBytes", payload["error"]["message"])
+        self.assertEqual(target.read_bytes(), b"alpha\n")
+
+    def test_transaction_rejects_nul_file_path(self):
+        request = self.tmpdir / "nul-file-path.json"
+        nul_path = str(self.tmpdir / "nul\x00target.txt")
+        request.write_text(
+            json.dumps(
+                {
+                    "files": [
+                        {
+                            "file": nul_path,
+                            "action": "create",
+                            "text": "content\n",
+                            "encoding": "utf-8",
+                            "lineEnding": "lf",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        result = self.run_tool(
+            "transaction", "--request-file", request, "--json", expect=2
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["error"]["type"], "validation_error")
+        self.assertIn("NUL", payload["error"]["message"])
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_create_overlong_name_reports_validation_error(self):
+        target = self.tmpdir / (("x" * 300) + ".txt")
+        result = self.run_tool(
+            "create",
+            "--file",
+            target,
+            "--to-encoding",
+            "utf-8",
+            "--to-line-ending",
+            "lf",
+            "--text",
+            "content\n",
+            "--json",
+            expect=2,
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["error"]["type"], "validation_error")
+        self.assertIn("file name exceeds", payload["error"]["message"])
+        self.assertFalse(target.exists())
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_transaction_create_overlong_name_reports_validation_error(self):
+        target = self.tmpdir / (("y" * 300) + ".txt")
+        request = self.tmpdir / "transaction-overlong-name.json"
+        request.write_text(
+            json.dumps(
+                {
+                    "files": [
+                        {
+                            "file": str(target),
+                            "action": "create",
+                            "text": "content\n",
+                            "encoding": "utf-8",
+                            "lineEnding": "lf",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = self.run_tool(
+            "transaction", "--request-file", request, "--json", expect=2
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["error"]["type"], "validation_error")
+        self.assertIn("file name exceeds", payload["error"]["message"])
+        self.assertFalse(target.exists())
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_remove_file_permission_error_reports_file_error_json(self):
+        m = self._import_safe_edit()
+        target = self.tmpdir / "remove-permission.txt"
+        content = b"keep\n"
+        target.write_bytes(content)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        def deny_unlink(self, *args, **kwargs):
+            raise PermissionError(
+                errno.EACCES,
+                "injected denial",
+                str(self),
+            )
+
+        with patch.object(m.Path, "unlink", deny_unlink), \
+                patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+            result = m.main(
+                [
+                    "remove-file",
+                    "--file",
+                    str(target),
+                    "--workspace-root",
+                    str(self.tmpdir),
+                    "--expected-sha256",
+                    hashlib.sha256(content).hexdigest(),
+                    "--no-lock",
+                    "--json",
+                ]
+            )
+
+        self.assertEqual(result, 2)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["error"]["type"], "file_error")
+        self.assertIn("failed to remove file", payload["error"]["message"])
+        self.assertTrue(target.exists())
+        self.assertEqual(target.read_bytes(), content)
+
+    def _readonly_capability(self):
+        return {
+            "directoryWritable": False,
+            "canWriteTmp": False,
+            "canCreateLock": False,
+            "executionMode": "readonly-fallback",
+            "suggestions": [],
+        }
+
+    def _run_readonly(self, m, argv):
+        stdout = io.StringIO()
+        m.clear_fs_capability_cache()
+        with patch.object(
+            m, "check_fs_capability", return_value=self._readonly_capability()
+        ), patch("sys.stdout", stdout):
+            result = m.main(argv)
+        return result, stdout.getvalue()
+
+    def test_readonly_fallback_allows_edit_dry_run(self):
+        m = self._import_safe_edit()
+        target = self.tmpdir / "readonly-edit-dry-run.txt"
+        target.write_bytes(b"before\n")
+
+        result, output = self._run_readonly(
+            m,
+            [
+                "edit",
+                "--file",
+                str(target),
+                "--old",
+                "before",
+                "--new",
+                "after",
+                "--expected-count",
+                "1",
+                "--dry-run",
+                "--no-lock",
+                "--json",
+            ],
+        )
+
+        self.assertEqual(result, 0)
+        payload = json.loads(output)
+        self.assertTrue(payload["dryRun"])
+        self.assertFalse(payload["written"])
+        self.assertEqual(target.read_bytes(), b"before\n")
+
+    def test_readonly_fallback_rejects_edit_write(self):
+        m = self._import_safe_edit()
+        target = self.tmpdir / "readonly-edit-write.txt"
+        target.write_bytes(b"before\n")
+
+        result, output = self._run_readonly(
+            m,
+            [
+                "edit",
+                "--file",
+                str(target),
+                "--old",
+                "before",
+                "--new",
+                "after",
+                "--expected-count",
+                "1",
+                "--no-lock",
+                "--json",
+            ],
+        )
+
+        self.assertEqual(result, 2)
+        payload = json.loads(output)
+        self.assertFalse(payload["ok"])
+        self.assertIn("Sandbox does not allow", payload["error"]["message"])
+        self.assertEqual(target.read_bytes(), b"before\n")
+
+    def test_readonly_fallback_allows_create_dry_run(self):
+        m = self._import_safe_edit()
+        target = self.tmpdir / "readonly-create-dry-run.txt"
+
+        result, output = self._run_readonly(
+            m,
+            [
+                "create",
+                "--file",
+                str(target),
+                "--to-encoding",
+                "utf-8",
+                "--to-line-ending",
+                "lf",
+                "--text",
+                "content\n",
+                "--dry-run",
+                "--json",
+            ],
+        )
+
+        self.assertEqual(result, 0)
+        payload = json.loads(output)
+        self.assertTrue(payload["dryRun"])
+        self.assertFalse(target.exists())
+
+    def test_readonly_fallback_rejects_create_write(self):
+        m = self._import_safe_edit()
+        target = self.tmpdir / "readonly-create-write.txt"
+
+        result, output = self._run_readonly(
+            m,
+            [
+                "create",
+                "--file",
+                str(target),
+                "--to-encoding",
+                "utf-8",
+                "--to-line-ending",
+                "lf",
+                "--text",
+                "content\n",
+                "--json",
+            ],
+        )
+
+        self.assertEqual(result, 2)
+        payload = json.loads(output)
+        self.assertFalse(payload["ok"])
+        self.assertIn("not writable", payload["error"]["message"])
+        self.assertFalse(target.exists())
+
+    def test_readonly_fallback_allows_remove_dry_run(self):
+        m = self._import_safe_edit()
+        target = self.tmpdir / "readonly-remove-dry-run.txt"
+        content = b"keep\n"
+        target.write_bytes(content)
+
+        result, output = self._run_readonly(
+            m,
+            [
+                "remove-file",
+                "--file",
+                str(target),
+                "--workspace-root",
+                str(self.tmpdir),
+                "--expected-sha256",
+                hashlib.sha256(content).hexdigest(),
+                "--dry-run",
+                "--json",
+            ],
+        )
+
+        self.assertEqual(result, 0)
+        payload = json.loads(output)
+        self.assertTrue(payload["wouldRemove"])
+        self.assertFalse(payload["removed"])
+        self.assertEqual(target.read_bytes(), content)
+
+    def test_readonly_fallback_rejects_remove_write(self):
+        m = self._import_safe_edit()
+        target = self.tmpdir / "readonly-remove-write.txt"
+        content = b"keep\n"
+        target.write_bytes(content)
+
+        result, output = self._run_readonly(
+            m,
+            [
+                "remove-file",
+                "--file",
+                str(target),
+                "--workspace-root",
+                str(self.tmpdir),
+                "--expected-sha256",
+                hashlib.sha256(content).hexdigest(),
+                "--json",
+            ],
+        )
+
+        self.assertEqual(result, 2)
+        payload = json.loads(output)
+        self.assertFalse(payload["ok"])
+        self.assertIn("not writable", payload["error"]["message"])
+        self.assertEqual(target.read_bytes(), content)
+
+    # =========================================================================
+    # Phase 2: structured conflicts, CR/rare separators, and scan budgets
+    # =========================================================================
+
+    def test_transaction_publish_conflict_payload_is_locale_independent(self):
+        m = self._import_safe_edit()
+        for message in ("file already exists", "文件已存在"):
+            with self.subTest(message=message):
+                exc = m.SafeEditError(message)
+                setattr(exc, "_transaction_publish_conflict", True)
+                payload = m.build_error_payload(
+                    exc, file_path="target.txt", command="transaction"
+                )
+                self.assertEqual(
+                    payload["error"]["type"], "transaction_conflict"
+                )
+                self.assertTrue(payload["publishConflict"])
+                self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
+                self.assertEqual(
+                    payload["rootCause"], "transaction_publish_conflict"
+                )
+                self.assertEqual(
+                    payload["failureReason"],
+                    "transaction_publish_conflict",
+                )
+                self.assertEqual(
+                    payload["error"]["reason"],
+                    "transaction_publish_conflict",
+                )
+                self.assertEqual(
+                    payload["recommendedAction"]["type"],
+                    "re_stat_and_retry",
+                )
+
+    def test_transaction_claim_move_collision_reports_publish_conflict(self):
+        m = self._import_safe_edit()
+        target = self.tmpdir / "phase2-claim-collision.txt"
+        target.write_bytes(b"alpha\n")
+        real_move = m._PreparedParentPin.move_entry_noreplace
+
+        def collide(pin, source, destination, *, recovery=False):
+            if (
+                not recovery
+                and source == target.name
+                and destination.endswith(".txn")
+            ):
+                raise FileExistsError("文件已存在")
+            return real_move(
+                pin, source, destination, recovery=recovery
+            )
+
+        with patch.object(
+            m._PreparedParentPin, "move_entry_noreplace", new=collide
+        ):
+            with self.assertRaises(m.SafeEditError) as ctx:
+                m.run_transaction_payload(
+                    self._transaction_args(m),
+                    self._edit_transaction_payload(target),
+                )
+
+        payload = m.build_error_payload(
+            ctx.exception, command="transaction"
+        )
+        self.assertEqual(payload["error"]["type"], "transaction_conflict")
+        self.assertTrue(payload["publishConflict"])
+        self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
+        self.assertEqual(target.read_bytes(), b"alpha\n")
+        self.assertEqual(
+            list(self.tmpdir.glob(".safe-edit-*.txn")), []
+        )
+
+    def test_transaction_install_move_collision_reports_publish_conflict(self):
+        m = self._import_safe_edit()
+        target = self.tmpdir / "phase2-install-collision.txt"
+        target.write_bytes(b"alpha\n")
+        real_move = m._PreparedParentPin.move_entry_noreplace
+
+        def collide(pin, source, destination, *, recovery=False):
+            if (
+                not recovery
+                and source.endswith(".txn")
+                and destination == target.name
+            ):
+                raise FileExistsError("file already exists")
+            return real_move(
+                pin, source, destination, recovery=recovery
+            )
+
+        with patch.object(
+            m._PreparedParentPin, "move_entry_noreplace", new=collide
+        ):
+            with self.assertRaises(m.SafeEditError) as ctx:
+                m.run_transaction_payload(
+                    self._transaction_args(m),
+                    self._edit_transaction_payload(target),
+                )
+
+        payload = m.build_error_payload(
+            ctx.exception, command="transaction"
+        )
+        self.assertEqual(payload["error"]["type"], "transaction_conflict")
+        self.assertTrue(payload["publishConflict"])
+        self.assertFalse(payload["written"])
+        self.assertEqual(target.read_bytes(), b"alpha\n")
+
+    def test_ignore_indent_cr_only_reports_ignore_indent(self):
+        m = self._import_safe_edit()
+        path = self.tmpdir / "phase2-cr-only.txt"
+        path.write_bytes(b"    alpha\r\tbeta\r")
+
+        result = self.run_tool(
+            "edit", "--file", path,
+            "--old", "alpha\rbeta",
+            "--new", "gamma\rdelta",
+            "--ignore-indent", "--expected-count", "1", "--json",
+        )
+
+        payload = json.loads(result.stdout)
+        self.assertEqual(
+            payload["operations"][0]["matchStrategy"], "ignore-indent"
+        )
+        self.assertEqual(path.read_bytes(), b"    gamma\rdelta\r")
+
+        cascade_result, cascade_changed, cascade_strategy = (
+            m.apply_literal_edit_cascade(
+                "    alpha\r\tbeta\r",
+                {
+                    "old": "alpha\rbeta",
+                    "new": "gamma\rdelta",
+                    "expected_count": 1,
+                },
+                "\r",
+            )
+        )
+        self.assertEqual(cascade_changed, 1)
+        self.assertEqual(cascade_strategy, "ignore-indent")
+        self.assertEqual(cascade_result, "    gamma\rdelta\r")
+
+    def test_ignore_indent_separator_matrix(self):
+        m = self._import_safe_edit()
+        separators = (
+            "\n", "\r", "\r\n", "\v", "\f", "\x1c",
+            "\x1d", "\x1e", "\x85", "\u2028", "\u2029",
+        )
+        for separator in separators:
+            with self.subTest(separator=repr(separator)):
+                newline = (
+                    separator
+                    if separator in ("\n", "\r", "\r\n")
+                    else "\n"
+                )
+                text = f"    alpha{separator}\tbeta{separator}"
+                result, changed, strategy = m.apply_literal_edit(
+                    text,
+                    {
+                        "old": f"alpha{separator}beta",
+                        "new": f"gamma{separator}delta",
+                        "expected_count": 1,
+                    },
+                    newline,
+                    ignore_indent=True,
+                )
+                self.assertEqual(changed, 1)
+                self.assertEqual(strategy, "ignore-indent")
+                self.assertEqual(
+                    result,
+                    f"    gamma{separator}delta{separator}",
+                )
+
+    def test_ignore_indent_mixed_separators_preserve_untouched_bytes(self):
+        m = self._import_safe_edit()
+        text = "prefix\r\n  alpha\v  beta\n"
+        result, changed, strategy = m.apply_literal_edit(
+            text,
+            {
+                "old": "alpha\vbeta",
+                "new": "gamma\vdelta",
+                "expected_count": 1,
+            },
+            "\n",
+            ignore_indent=True,
+        )
+        self.assertEqual(changed, 1)
+        self.assertEqual(strategy, "ignore-indent")
+        self.assertEqual(result, "prefix\r\n  gamma\vdelta\n")
+
+    def test_auto_match_no_op_ok_continues_to_ignore_indent(self):
+        m = self._import_safe_edit()
+        text = "    alpha\n\tbeta\n"
+        result, changed, strategy = m.apply_literal_edit_cascade(
+            text,
+            {
+                "old": "alpha\nbeta",
+                "new": "gamma\ndelta",
+                "expected_count": 1,
+                "no_op_ok": True,
+            },
+            "\n",
+        )
+        self.assertEqual(changed, 1)
+        self.assertEqual(strategy, "ignore-indent")
+        self.assertEqual(result, "    gamma\ndelta\n")
+
+    def test_auto_match_no_op_ok_all_strategies_reports_no_match(self):
+        m = self._import_safe_edit()
+        text = "    alpha\n\tbeta\n"
+        result, changed, strategy = m.apply_literal_edit_cascade(
+            text,
+            {
+                "old": "missing",
+                "new": "replacement",
+                "expected_count": 1,
+                "no_op_ok": True,
+            },
+            "\n",
+        )
+        self.assertEqual(result, text)
+        self.assertEqual(changed, 0)
+        self.assertEqual(strategy, "no-match")
+
+    def test_auto_match_expected_count_zero_keeps_exact_noop(self):
+        m = self._import_safe_edit()
+        text = "    alpha\n\tbeta\n"
+        result, changed, strategy = m.apply_literal_edit_cascade(
+            text,
+            {
+                "old": "missing",
+                "new": "replacement",
+                "expected_count": 0,
+                "no_op_ok": True,
+            },
+            "\n",
+        )
+        self.assertEqual(result, text)
+        self.assertEqual(changed, 0)
+        self.assertEqual(strategy, "exact")
+
+    def test_auto_match_no_op_ok_cli_regression(self):
+        path = self.tmpdir / "phase2-auto-noop.txt"
+        path.write_bytes(b"    alpha\n\tbeta\n")
+
+        result = self.run_tool(
+            "edit", "--file", path,
+            "--old", "alpha\nbeta",
+            "--new", "gamma\ndelta",
+            "--auto-match", "--no-op-ok",
+            "--expected-count", "1", "--json",
+        )
+
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["changed"], 1)
+        self.assertEqual(
+            payload["operations"][0]["matchStrategy"], "ignore-indent"
+        )
+        self.assertEqual(path.read_bytes(), b"    gamma\ndelta\n")
+
+        missing = self.tmpdir / "phase2-auto-noop-missing.txt"
+        missing.write_bytes(b"    alpha\n")
+        result = self.run_tool(
+            "edit", "--file", missing,
+            "--old", "absent", "--new", "replacement",
+            "--auto-match", "--no-op-ok",
+            "--expected-count", "1", "--json",
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["changed"], 0)
+        self.assertEqual(
+            payload["operations"][0]["matchStrategy"], "no-match"
+        )
+        self.assertEqual(missing.read_bytes(), b"    alpha\n")
+
+    def test_compact_diff_profiles_each_text_once(self):
+        m = self._import_safe_edit()
+        before = "header\n" + ("row\n" * 500)
+        after = before + "tail\n"
+        with patch.object(
+            m, "_line_break_profile", wraps=m._line_break_profile
+        ) as profile_mock:
+            diff, _truncated = m.generate_compact_diff(
+                Path("profile.txt"), before, after, 3
+            )
+        self.assertEqual(profile_mock.call_count, 2)
+        self.assertIn("tail", diff)
+
+    def test_compact_diff_separator_matrix(self):
+        m = self._import_safe_edit()
+        separators = (
+            "\n", "\r", "\r\n", "\v", "\f", "\x1c",
+            "\x1d", "\x1e", "\x85", "\u2028", "\u2029",
+        )
+        for separator in separators:
+            with self.subTest(separator=repr(separator)):
+                text = f"a{separator}b{separator}c"
+                self.assertEqual(
+                    m._count_line_breaks(text, 0, len(text)), 2
+                )
+                offset = 0
+                for line_number, part in enumerate(
+                    ("a", "b", "c"), start=1
+                ):
+                    self.assertEqual(
+                        m._line_number_at(text, offset), line_number
+                    )
+                    self.assertEqual(
+                        m._line_start_at(text, offset), offset
+                    )
+                    end = min(
+                        len(text),
+                        offset + len(part) + len(separator),
+                    )
+                    self.assertEqual(
+                        m._line_end_at(text, offset), end
+                    )
+                    offset = end
+
+                before = (
+                    f"alpha{separator}beta{separator}gamma{separator}"
+                )
+                after = before + f"delta{separator}"
+                diff, _truncated = m.generate_compact_diff(
+                    Path("separator.txt"), before, after, 3
+                )
+                self.assertIn("delta", diff)
+
+    def test_take_compact_lines_bounds_search_to_window_end(self):
+        m = self._import_safe_edit()
+        text = "a\nb\n" + ("x" * 1000) + "\n"
+        with patch.object(
+            m, "_line_end_at", wraps=m._line_end_at
+        ) as end_mock:
+            lines, truncated = m._take_compact_lines(text, 0, 4, 10)
+        self.assertEqual(lines, ["a", "b"])
+        self.assertFalse(truncated)
+        self.assertTrue(end_mock.call_count)
+        for call in end_mock.call_args_list:
+            self.assertEqual(call.args[2], 4)
+
+    def test_context_lf_only_skips_cr_scans_first(self):
+        m = self._import_safe_edit()
+        text = "scope-A\nneedle\n" * 200
+        with patch.object(
+            m, "_context_break_profile", wraps=m._context_break_profile
+        ) as profile_mock, patch.object(
+            m, "_rfind_break", wraps=m._rfind_break
+        ) as scan_mock:
+            result, changed, _strategy = m.apply_literal_edit(
+                text,
+                {"old": "needle", "new": "changed", "first": True},
+                "\n",
+                context_before="scope-A",
+            )
+        self.assertEqual(changed, 1)
+        self.assertIn("changed", result)
+        self.assertEqual(profile_mock.call_count, 1)
+        self.assertTrue(scan_mock.call_count)
+        for call in scan_mock.call_args_list:
+            character = call.args[1]
+            profile = call.args[4]
+            if character == "\r":
+                self.assertFalse(profile.has_cr)
+            else:
+                self.assertEqual(character, "\n")
+                self.assertTrue(profile.has_lf)
+
+    def test_context_lf_only_skips_cr_scans_expected_count(self):
+        m = self._import_safe_edit()
+        text = "scope-A\nneedle\n" * 200
+        with patch.object(
+            m, "_context_break_profile", wraps=m._context_break_profile
+        ) as profile_mock, patch.object(
+            m, "_rfind_break", wraps=m._rfind_break
+        ) as scan_mock:
+            result, changed, _strategy = m.apply_literal_edit(
+                text,
+                {
+                    "old": "needle",
+                    "new": "changed",
+                    "first": True,
+                    "expected_count": 200,
+                },
+                "\n",
+                context_before="scope-A",
+            )
+        self.assertEqual(changed, 1)
+        self.assertIn("changed", result)
+        self.assertEqual(profile_mock.call_count, 1)
+        self.assertTrue(scan_mock.call_count)
+        for call in scan_mock.call_args_list:
+            character = call.args[1]
+            profile = call.args[4]
+            if character == "\r":
+                self.assertFalse(profile.has_cr)
+            else:
+                self.assertEqual(character, "\n")
+                self.assertTrue(profile.has_lf)
+
+    def test_context_after_lf_only_skips_cr_scans(self):
+        m = self._import_safe_edit()
+        text = "needle\nscope-B\n" * 200
+        with patch.object(
+            m, "_context_break_profile", wraps=m._context_break_profile
+        ) as profile_mock, patch.object(
+            m, "_find_break", wraps=m._find_break
+        ) as scan_mock:
+            result, changed, _strategy = m.apply_literal_edit(
+                text,
+                {"old": "needle", "new": "changed", "first": True},
+                "\n",
+                context_after="scope-B",
+            )
+        self.assertEqual(changed, 1)
+        self.assertIn("changed", result)
+        self.assertEqual(profile_mock.call_count, 1)
+        self.assertTrue(scan_mock.call_count)
+        for call in scan_mock.call_args_list:
+            character = call.args[1]
+            profile = call.args[3]
+            if character == "\r":
+                self.assertFalse(profile.has_cr)
+            else:
+                self.assertEqual(character, "\n")
+                self.assertTrue(profile.has_lf)
+
 
 class StdioEncodingTests(unittest.TestCase):
     """CLI stdio must stay UTF-8 even when the host codepage differs."""

@@ -41,7 +41,8 @@ MCP limits, or error envelopes. It does not replace the hard rules in
   16 MiB of prepared output use bounded JSON fallback storage and are prepared
   again at confirmation.
 - Full diffs remain in `structuredContent`. Above 256 KiB, compatibility
-  `content` retains a transaction-budgeted compact diff and truncation markers.
+  `content` retains bounded error/recovery fields, bounded stat file hashes,
+  transaction-budgeted compact diffs, and truncation markers.
 
 ## Staging and rollback
 
@@ -65,8 +66,10 @@ MCP limits, or error envelopes. It does not replace the hard rules in
 - Original quarantines enter `ATTEMPT_FINALIZE` only after all planned mutations
   and the final parent validation sweep succeed. Cleanup problems appear in
   `cleanupWarnings`.
-- Inspect `written`, `rolledBack`, `partialWrite`, `rollbackConflict`, and
-  `rollbackErrors` for the real result. `crashAtomic` is `false`: no multi-file
+- Inspect `written`, `rolledBack`, `partialWrite`, `rollbackConflict`,
+  `publishConflict`, and `rollbackErrors` for the real result. Ordinary
+  claim/install collisions are `transaction_conflict`; confirmed SHA-256
+  mismatches retain `hash_mismatch` diagnostics. `crashAtomic` is `false`: no multi-file
   commit is guaranteed across process crashes, power loss, or filesystems.
 - Recovery retains stage and quarantine artifacts when ownership cannot be
   proven. An artifact label uses the fixed format

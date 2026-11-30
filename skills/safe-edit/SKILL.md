@@ -109,8 +109,9 @@ bounded JSON fallback storage and are prepared again at confirmation. Batch rela
 random per-parent short-lived best-effort capability observations, request validation, and lock coordination are shared. Do not
 JSON-stringify, Base64-encode, or create payload files for these tool calls.
 Dry-runs include compact diffs by default; set per-file `diff: true` only when a
-full structured diff is needed. Above 256 KiB, compatibility `content` retains a
-transaction-budgeted compact diff while `structuredContent` keeps the full result. Large batches of independent exact replacements use a single
+full structured diff is needed. Above 256 KiB, compatibility `content` retains
+bounded error/recovery fields, stat file hashes, transaction-budgeted compact diffs,
+and truncation markers; `structuredContent` keeps the full result. Large batches of independent exact replacements use a single
 scan only when equivalence to ordered per-operation semantics is strictly proven;
 otherwise they automatically fall back to the ordinary path. ASCII space/tab trim uses staged short-run passes, with regex for long or residual patterns.
 
@@ -253,6 +254,11 @@ Never apply this shortcut to `remove-file`: re-read and reconfirm the changed
 file before deletion. A `create` failure on an existing file may stream at most 50 MiB in bounded chunks to return the
 existing file's `actualSha256`, but it must not be converted automatically into
 an edit; inspect the existing file first.
+
+A transaction claim/install collision returns `transaction_conflict`,
+`publishConflict: true`, and `re_stat_and_retry`. A confirmed SHA-256 mismatch
+remains `hash_mismatch` with its current-hash retry fields, even when
+`publishConflict` is also true.
 
 The selected editStrategy is locked for the lifetime of the file. Do NOT switch to another edit mechanism after a command failure. Continue using the cached editStrategy.
 

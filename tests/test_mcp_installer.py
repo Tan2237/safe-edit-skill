@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -323,6 +325,120 @@ class SafeEditMcpInstallerTests(unittest.TestCase):
         updated = json.loads(target.read_text(encoding="utf-8"))
         self.assertIn("other", updated["mcpServers"])
         self.assertIn("safe-edit", updated["mcpServers"])
+
+    def test_backup_names_increment_without_overwriting(self):
+        target = self.project / ".mcp.json"
+        original = b'{"mcpServers":{"other":{"command":"x"}}}\r\n'
+        target.write_bytes(original)
+        first = target.with_name(target.name + ".safe-edit.bak")
+        second = target.with_name(target.name + ".safe-edit.bak.1")
+        first.write_bytes(b"existing backup")
+        second.write_bytes(b"existing numbered backup")
+
+        summary = installer.install_configs(
+            clients=["claude-code"],
+            scope="project",
+            home=self.home,
+            project_dir=self.project,
+            invocation=self.invocation,
+        )
+
+        backup = Path(summary["results"][0]["backup"])
+        self.assertEqual(
+            backup, target.with_name(target.name + ".safe-edit.bak.2")
+        )
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(first.read_bytes(), b"existing backup")
+        self.assertEqual(
+            second.read_bytes(), b"existing numbered backup"
+        )
+
+    def test_backup_creation_retries_after_existing_file_race(self):
+        target = self.project / ".mcp.json"
+        occupied = target.with_name(target.name + ".safe-edit.bak")
+        occupied.write_bytes(b"occupied")
+        retry = target.with_name(target.name + ".safe-edit.bak.1")
+        candidates = iter([occupied, retry])
+        original = b"original"
+
+        with patch.object(
+            installer,
+            "_next_backup",
+            side_effect=lambda path: next(candidates),
+        ):
+            backup = installer._create_backup(target, original)
+
+        self.assertEqual(backup, retry)
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(occupied.read_bytes(), b"occupied")
+
+    def test_dangling_backup_symlink_is_not_followed(self):
+        target = self.project / ".mcp.json"
+        original = b'{"mcpServers":{"other":{"command":"x"}}}\n'
+        target.write_bytes(original)
+        outside = self.root / "outside-backup-target"
+        link = target.with_name(target.name + ".safe-edit.bak")
+        try:
+            os.symlink(str(outside), str(link))
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"symlinks are unavailable: {error}")
+
+        summary = installer.install_configs(
+            clients=["claude-code"],
+            scope="project",
+            home=self.home,
+            project_dir=self.project,
+            invocation=self.invocation,
+        )
+
+        backup = Path(summary["results"][0]["backup"])
+        self.assertEqual(
+            backup, target.with_name(target.name + ".safe-edit.bak.1")
+        )
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertFalse(outside.exists())
+        self.assertTrue(link.is_symlink())
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits are not portable")
+    def test_backup_is_owner_only_on_posix(self):
+        target = self.project / ".mcp.json"
+        target.write_bytes(b'{"mcpServers":{}}\n')
+        target.chmod(0o644)
+
+        summary = installer.install_configs(
+            clients=["claude-code"],
+            scope="project",
+            home=self.home,
+            project_dir=self.project,
+            invocation=self.invocation,
+        )
+
+        backup = Path(summary["results"][0]["backup"])
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+
+    def test_write_failure_restores_existing_config_bytes(self):
+        target = self.project / ".mcp.json"
+        original = b'{"mcpServers":{"other":{"command":"x"}}}\n'
+        target.write_bytes(original)
+        real_write = installer._write_atomic
+
+        def fail_on_cursor(action):
+            if action.client == "cursor":
+                raise OSError("simulated write failure")
+            return real_write(action)
+
+        with patch.object(
+            installer, "_write_atomic", side_effect=fail_on_cursor
+        ), self.assertRaises(installer.InstallError):
+            installer.install_configs(
+                clients=["claude-code", "cursor"],
+                scope="project",
+                home=self.home,
+                project_dir=self.project,
+                invocation=self.invocation,
+            )
+
+        self.assertEqual(target.read_bytes(), original)
 
     def test_write_failure_rolls_back_completed_file_actions(self):
         real_write = installer._write_atomic
