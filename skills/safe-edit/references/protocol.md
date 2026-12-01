@@ -43,6 +43,10 @@ MCP limits, or error envelopes. It does not replace the hard rules in
 - Full diffs remain in `structuredContent`. Above 256 KiB, compatibility
   `content` retains bounded error/recovery fields, bounded stat file hashes,
   transaction-budgeted compact diffs, and truncation markers.
+- `detail: "compact"` projects successful stat and transaction results down to
+  editing guards, preview review fields, and abnormal write states in both
+  response channels. Errors remain full. Token-only confirmation retains the
+  preview's detail setting; `detail: "full"` is the compatible default.
 
 ## Staging and rollback
 

@@ -273,6 +273,7 @@ MCP 结构化工具可用时，所有已有文件编辑都使用 `safe_edit_tran
 3. 风险修改只做一次 `dryRun`；确认只发 `{"transactionId":"..."}`，不重传 files/options；放弃时只发 `{"cancelTransactionId":"..."}`，不会写入。
 4. 同一请求不重复 preview；token 过期或已消费时重新 stat 并开启新预演。
 5. compact diff 有事务总预算（240 行 / 32,000 字符），检查 `diffBudget`、`diffTruncatedBy`、`diffOmitted`；需要完整 diff 时只对指定文件设 `diff: true`。
+6. 正常 stat 和 transaction 使用 `detail: "compact"` 精简成功结果，保留编辑哈希、预览 diff 和异常写入状态；错误始终完整返回。只用 transactionId 确认时会沿用预览的 detail；需要诊断或编码元数据时改用 `detail: "full"`（默认）。
 
 | 场景 | 调用次数 |
 |---|---|
@@ -812,8 +813,10 @@ parent/target identity 和输入哈希，再直接写入计划字节，不重跑
 通过 `diffBudget`、`diffTruncatedBy`、`diffOmitted` 显式标记。显式
 `diff: true` 的文件在 `structuredContent` 中返回完整 diff，不消耗 compact
 总预算。工具结果超过 256 KiB 时，文本兼容 `content` 保留关键错误/恢复字段、
-按预算截断的 stat 文件哈希摘要，以及受事务预算约束的 compact diff 和截断标记；
-`structuredContent` 仍是完整结果，调用方可先审查再确认。
+按预算截断的 stat 文件哈希摘要，以及受事务预算约束的 compact diff 和截断标记。
+默认 `detail: "full"` 的 `structuredContent` 是完整结果；显式使用
+`detail: "compact"` 时，`content` 与 `structuredContent` 均为精简成功结果，
+错误响应不受影响，调用方可先审查再确认。
 
 每个输出先在已 pin 的父目录内写入随机隐藏 sibling stage，完成全部字节写入、文件
 `fsync` 和内容复验后才进入发布步骤。编辑已有文件时，事务先用 no-replace 操作把

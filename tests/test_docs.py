@@ -83,6 +83,18 @@ class DocumentationTests(unittest.TestCase):
             ):
                 self.assertIn(value, text)
 
+    def test_compact_response_contract_is_explicit(self):
+        documents = (
+            SKILL.read_text(encoding="utf-8"),
+            README.read_text(encoding="utf-8"),
+            (SKILL_DIR / "references" / "protocol.md").read_text(
+                encoding="utf-8"
+            ),
+        )
+        for text in documents:
+            self.assertIn('detail: "compact"', text)
+            self.assertIn('detail: "full"', text)
+
     def test_encoding_and_installer_contracts_are_explicit(self):
         skill = SKILL.read_text(encoding="utf-8")
         readme = README.read_text(encoding="utf-8")

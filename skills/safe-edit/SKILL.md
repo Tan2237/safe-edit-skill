@@ -75,7 +75,11 @@ of `editStrategy`. The strategy selects a fallback only when MCP is unavailable.
 3. Call `safe_edit_transaction` with raw `old`, `new`, `text`, and `operations`
    values plus the returned SHA-256 guards. Do not JSON-stringify, Base64-encode,
    or create payload files for structured calls.
-4. Batch related files into one transaction. Treat
+4. Use `detail: "compact"` for routine stat and transaction calls. It preserves
+   editing guards, preview diffs, and abnormal write states; errors remain full.
+   Token-only confirmation remembers the preview's detail setting. Use
+   `detail: "full"` only when diagnostic or encoding metadata is needed.
+5. Batch related files into one transaction. Treat
    `atomicity: prevalidated-with-rollback` as conflict-safe best-effort rollback;
    `crashAtomic` is false.
 

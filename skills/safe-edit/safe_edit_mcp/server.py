@@ -136,6 +136,7 @@ _STAT_ARGUMENT_KEYS = frozenset(
         "maxBytes",
         "lockTimeout",
         "lockStaleSeconds",
+        "detail",
     }
 )
 _STAT_FILE_KEYS = frozenset(
@@ -161,6 +162,7 @@ _TRANSACTION_ARGUMENT_KEYS = frozenset(
         "fuzzyWorkers",
         "lockTimeout",
         "lockStaleSeconds",
+        "detail",
     }
 )
 _TRANSACTION_FILE_KEYS = frozenset(
@@ -358,8 +360,14 @@ def _validate_stat_file(item: Any, index: int) -> None:
     _validate_sha256(item, "expectedSha256", label)
 
 
+def _validate_detail(arguments: Dict[str, Any]) -> None:
+    if arguments.get("detail", "full") not in ("compact", "full"):
+        raise ToolInputError("detail must be compact or full")
+
+
 def _validate_stat_arguments(arguments: Dict[str, Any]) -> None:
     _reject_unknown_keys(arguments, _STAT_ARGUMENT_KEYS, "arguments")
+    _validate_detail(arguments)
     files = _require_files(arguments)
     for index, item in enumerate(files):
         _validate_stat_file(item, index)
@@ -584,6 +592,7 @@ def _validate_transaction_arguments(arguments: Dict[str, Any]) -> None:
     _reject_unknown_keys(
         arguments, _TRANSACTION_ARGUMENT_KEYS, "arguments"
     )
+    _validate_detail(arguments)
     has_files = "files" in arguments
     has_transaction_id = "transactionId" in arguments
     has_cancellation_id = "cancelTransactionId" in arguments
@@ -855,6 +864,7 @@ def _remember_pending_transaction(
         "argumentsJson": cached_arguments_json,
         "prepared": cached_prepared,
         "sizeBytes": retained_bytes,
+        "detail": arguments.get("detail", "full"),
     }
     return transaction_id
 
@@ -1320,7 +1330,97 @@ def _compact_compatibility_stat_files(
     }
 
 
-def _tool_result(summary: Dict[str, Any]) -> Dict[str, Any]:
+def _result_fields(value: Dict[str, Any], fields: tuple) -> Dict[str, Any]:
+    return {key: value[key] for key in fields if key in value}
+
+
+def _compact_success_result(summary: Dict[str, Any]) -> Dict[str, Any]:
+    command = summary.get("command")
+    files = summary.get("files")
+    if command == "stat-many" and isinstance(files, list):
+        return {
+            "ok": summary.get("ok"),
+            "files": [
+                _result_fields(
+                    item, ("file", "sha256", "editStrategy")
+                )
+                for item in files
+                if isinstance(item, dict)
+            ],
+        }
+    if command != "transaction" or not isinstance(files, list):
+        return summary
+
+    compact = _result_fields(
+        summary,
+        (
+            "ok",
+            "dryRun",
+            "written",
+            "skipped",
+            "cancelled",
+            "transactionIdConsumed",
+            "transactionId",
+            "transactionExpiresInSeconds",
+            "confirmed",
+            "diffBudget",
+        ),
+    )
+    for key in (
+        "rolledBack",
+        "partialWrite",
+        "rollbackConflict",
+        "publishConflict",
+        "rollbackErrors",
+        "cleanupWarnings",
+    ):
+        if summary.get(key):
+            compact[key] = summary[key]
+    compact["files"] = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        compact_item = _result_fields(
+            item,
+            (
+                "file",
+                "written",
+                "created",
+                "skipped",
+                "reason",
+                "sha256",
+                "resultSha256",
+                "wouldCreate",
+                "diff",
+                "diffMode",
+                "diffTruncated",
+                "diffTruncatedBy",
+                "diffOmitted",
+            ),
+        )
+        if summary.get("dryRun") and isinstance(
+            item.get("operations"), list
+        ):
+            compact_item["operations"] = [
+                _result_fields(
+                    operation,
+                    ("index", "op", "changed", "matchStrategy"),
+                )
+                for operation in item["operations"]
+                if isinstance(operation, dict)
+            ]
+        for key in ("rollbackErrors", "cleanupWarnings"):
+            if item.get(key):
+                compact_item[key] = item[key]
+        compact["files"].append(compact_item)
+    return compact
+
+
+def _tool_result(
+    summary: Dict[str, Any], *, detail: str = "full"
+) -> Dict[str, Any]:
+    if detail == "compact":
+        summary = _compact_success_result(summary)
     compatibility_size = _json_size_with_limit(
         summary, MAX_COMPAT_TEXT_BYTES
     )
@@ -1831,6 +1931,15 @@ TRANSACTION_ITEM_SCHEMA = {
     "additionalProperties": False,
 }
 
+RESPONSE_DETAIL_SCHEMA = {
+    "type": "string",
+    "enum": ["compact", "full"],
+    "default": "full",
+    "description": (
+        "Use compact to omit routine success metadata; errors remain full."
+    ),
+}
+
 TOOLS = [
     {
         "name": "safe_edit_preflight",
@@ -1874,6 +1983,7 @@ TOOLS = [
                     "items": FILE_ITEM_SCHEMA,
                 },
                 "encoding": {"type": "string", "default": "auto"},
+                "detail": RESPONSE_DETAIL_SCHEMA,
                 "maxBytes": {
                     "type": "integer",
                     "minimum": 1,
@@ -1943,6 +2053,7 @@ TOOLS = [
                     ),
                 },
                 "dryRun": {"type": "boolean", "default": False},
+                "detail": RESPONSE_DETAIL_SCHEMA,
                 "maxBytes": {
                     "type": "integer",
                     "minimum": 1,
@@ -2077,6 +2188,22 @@ def _validate_initialize_params(params: Dict[str, Any]) -> None:
     )
 
 
+def _response_detail(name: str, arguments: Any) -> str:
+    if not isinstance(arguments, dict):
+        return "full"
+    detail = arguments.get("detail", "full")
+    if name == "safe_edit_transaction" and "transactionId" in arguments:
+        transaction_id = arguments["transactionId"]
+        pending = (
+            _PENDING_TRANSACTIONS.get(transaction_id)
+            if isinstance(transaction_id, str)
+            else None
+        )
+        if pending is not None:
+            detail = pending.get("detail", "full")
+    return detail if detail in ("compact", "full") else "full"
+
+
 def handle_message(message: Any) -> Optional[Dict[str, Any]]:
     _prune_pending_transactions()
     if not isinstance(message, dict):
@@ -2155,6 +2282,7 @@ def handle_message(message: Any) -> Optional[Dict[str, Any]]:
         ):
             return _rpc_error(request_id, -32602, "Invalid params")
         arguments = params.get("arguments")
+        detail = _response_detail(name, arguments)
         try:
             summary = execute_tool(name, arguments)
         except ToolInputError as error:
@@ -2178,7 +2306,7 @@ def handle_message(message: Any) -> Optional[Dict[str, Any]]:
             result = _internal_tool_failure(error, name, **context)
         else:
             try:
-                result = _tool_result(summary)
+                result = _tool_result(summary, detail=detail)
             except Exception as error:
                 result = _internal_tool_failure(
                     error,

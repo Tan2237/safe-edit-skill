@@ -96,6 +96,17 @@ def _initialize_params(protocol_version="2025-11-25"):
     }
 
 
+def _tool_call(name, arguments, request_id=1):
+    return server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+    )
+
+
 class SafeEditMcpTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory(
@@ -124,6 +135,138 @@ class SafeEditMcpTests(unittest.TestCase):
                 "safe_edit_stat",
                 "safe_edit_transaction",
             ],
+        )
+
+    def test_compact_stat_result_keeps_only_editing_guards(self):
+        target = self.root / "compact-stat.txt"
+        target.write_bytes(b"alpha\n")
+
+        full = _tool_call("safe_edit_stat", {"files": [str(target)]})
+        compact = _tool_call(
+            "safe_edit_stat",
+            {"files": [str(target)], "detail": "compact"},
+        )
+        full_payload = full["result"]["structuredContent"]
+        compact_payload = compact["result"]["structuredContent"]
+
+        self.assertIn("encoding", full_payload["files"][0])
+        self.assertEqual(set(compact_payload), {"ok", "files"})
+        self.assertEqual(
+            set(compact_payload["files"][0]),
+            {"file", "sha256", "editStrategy"},
+        )
+        self.assertEqual(
+            compact_payload["files"][0]["sha256"],
+            full_payload["files"][0]["sha256"],
+        )
+        self.assertEqual(
+            json.loads(compact["result"]["content"][0]["text"]),
+            compact_payload,
+        )
+        self.assertLess(
+            len(json.dumps(compact_payload)), len(json.dumps(full_payload))
+        )
+
+    def test_compact_preview_and_confirmation_keep_review_fields(self):
+        target = self.root / "compact-transaction.txt"
+        target.write_bytes(b"alpha\n")
+        expected = server.execute_tool(
+            "safe_edit_stat", {"files": [str(target)]}
+        )["files"][0]["sha256"]
+        preview = _tool_call(
+            "safe_edit_transaction",
+            {
+                "dryRun": True,
+                "detail": "compact",
+                "files": [
+                    {
+                        "file": str(target),
+                        "expectedSha256": expected,
+                        "operations": [
+                            {
+                                "op": "edit",
+                                "old": "alpha",
+                                "new": "beta",
+                                "expected_count": 1,
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        preview_payload = preview["result"]["structuredContent"]
+        preview_file = preview_payload["files"][0]
+
+        self.assertIn("transactionId", preview_payload)
+        self.assertIn("diffBudget", preview_payload)
+        self.assertIn("diff", preview_file)
+        self.assertIn("resultSha256", preview_file)
+        self.assertEqual(
+            set(preview_file["operations"][0]),
+            {"index", "op", "changed", "matchStrategy"},
+        )
+        self.assertNotIn("transport", preview_payload)
+        self.assertNotIn("serverInstanceId", preview_payload)
+
+        applied = _tool_call(
+            "safe_edit_transaction",
+            {"transactionId": preview_payload["transactionId"]},
+        )
+        applied_payload = applied["result"]["structuredContent"]
+        self.assertTrue(applied_payload["confirmed"])
+        self.assertEqual(
+            applied_payload["files"][0]["sha256"],
+            preview_file["resultSha256"],
+        )
+        self.assertNotIn("operations", applied_payload["files"][0])
+        self.assertNotIn("elapsedMs", applied_payload)
+        self.assertEqual(target.read_bytes(), b"beta\n")
+        self.assertEqual(
+            json.loads(applied["result"]["content"][0]["text"]),
+            applied_payload,
+        )
+
+    def test_compact_errors_remain_full(self):
+        target = self.root / "compact-error.txt"
+        target.write_bytes(b"alpha\n")
+        response = _tool_call(
+            "safe_edit_stat",
+            {
+                "detail": "compact",
+                "files": [
+                    {"file": str(target), "expectedSha256": "0" * 64}
+                ],
+            },
+        )
+        payload = response["result"]["structuredContent"]
+
+        self.assertTrue(response["result"]["isError"])
+        self.assertEqual(payload["error"]["type"], "hash_mismatch")
+        self.assertIn("serverInstanceId", payload)
+        self.assertIn("recommendedAction", payload)
+        self.assertEqual(
+            json.loads(response["result"]["content"][0]["text"]), payload
+        )
+
+        invalid = _tool_call(
+            "safe_edit_stat",
+            {"files": [str(target)], "detail": "verbose"},
+        )
+        self.assertTrue(invalid["result"]["isError"])
+        self.assertIn(
+            "detail must be compact or full",
+            invalid["result"]["content"][0]["text"],
+        )
+
+    def test_invalid_confirmation_id_returns_tool_error(self):
+        response = _tool_call(
+            "safe_edit_transaction", {"transactionId": []}
+        )
+
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn(
+            "transactionId must be a non-empty string",
+            response["result"]["content"][0]["text"],
         )
 
     def test_stat_many_failure_identifies_file(self):
@@ -1217,6 +1360,9 @@ class SafeEditMcpTests(unittest.TestCase):
         self.assertIn("fuzzy", properties)
         self.assertIn("fuzzyWorkers", properties)
         self.assertEqual(
+            properties["detail"]["enum"], ["compact", "full"]
+        )
+        self.assertEqual(
             properties["lockTimeout"]["maximum"],
             implementation.MAX_LOCK_TIMEOUT_SECONDS,
         )
@@ -1230,6 +1376,9 @@ class SafeEditMcpTests(unittest.TestCase):
             if tool["name"] == "safe_edit_stat"
         )
         stat_properties = stat_tool["inputSchema"]["properties"]
+        self.assertEqual(
+            stat_properties["detail"]["enum"], ["compact", "full"]
+        )
         self.assertEqual(stat_properties["lockTimeout"]["minimum"], 0)
         self.assertEqual(
             stat_properties["lockStaleSeconds"]["minimum"], 0
