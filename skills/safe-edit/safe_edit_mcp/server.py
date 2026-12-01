@@ -2102,27 +2102,12 @@ TOOLS = [
                     "type": "number",
                     "minimum": 0,
                 },
-                **TRANSACTION_ITEM_SCHEMA["properties"],
             },
             "oneOf": [
                 {
                     "required": ["files"],
                     "not": {
                         "anyOf": [
-                            {"required": [key]}
-                            for key in (
-                                *TRANSACTION_ITEM_SCHEMA["properties"],
-                                "transactionId",
-                                "cancelTransactionId",
-                            )
-                        ]
-                    },
-                },
-                {
-                    "required": ["file"],
-                    "not": {
-                        "anyOf": [
-                            {"required": ["files"]},
                             {"required": ["transactionId"]},
                             {"required": ["cancelTransactionId"]},
                         ]

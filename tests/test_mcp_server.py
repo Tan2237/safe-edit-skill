@@ -1583,7 +1583,7 @@ class SafeEditMcpTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"before\n")
         self.assertNotIn("must-not-be-read", response["result"]["content"][0]["text"])
 
-    def test_batch_transaction_schema_rejects_single_file_fields(self):
+    def test_transaction_schema_advertises_only_batch_file_payloads(self):
         response = server.handle_message(
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         )
@@ -1592,6 +1592,7 @@ class SafeEditMcpTests(unittest.TestCase):
             for tool in response["result"]["tools"]
             if tool["name"] == "safe_edit_transaction"
         )
+        properties = transaction["inputSchema"]["properties"]
         batch = next(
             branch
             for branch in transaction["inputSchema"]["oneOf"]
@@ -1601,11 +1602,10 @@ class SafeEditMcpTests(unittest.TestCase):
             entry["required"][0] for entry in batch["not"]["anyOf"]
         }
 
-        self.assertEqual(
-            forbidden,
-            set(implementation._TRANSACTION_FILE_KEYS)
-            | {"transactionId", "cancelTransactionId"},
+        self.assertTrue(
+            set(implementation._TRANSACTION_FILE_KEYS).isdisjoint(properties)
         )
+        self.assertEqual(forbidden, {"transactionId", "cancelTransactionId"})
 
     def test_resource_limits_match_runtime_and_tool_schemas(self):
         response = server.handle_message(
@@ -1664,9 +1664,13 @@ class SafeEditMcpTests(unittest.TestCase):
             confirmation,
             {"required": ["transactionId"], "maxProperties": 1},
         )
-        self.assertTrue(
+        self.assertFalse(
             any(branch.get("required") == ["file"] for branch in branches)
         )
+        transaction_bytes = json.dumps(
+            tools["safe_edit_transaction"], separators=(",", ":")
+        ).encode("utf-8")
+        self.assertLessEqual(len(transaction_bytes), 7_000)
         operation_properties = operation_schema["items"]["properties"]
         self.assertTrue(operation_properties["preserve_indent"]["default"])
 

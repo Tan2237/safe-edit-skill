@@ -11,6 +11,9 @@ MCP limits, or error envelopes. It does not replace the hard rules in
 - Transaction input and output each total at most 128 MiB; a prepared plan
   retains at most 160 MiB. A call has at most 128 files, 256 operations per
   file, 1,024 operations total, and 128 JSON nesting levels.
+- The advertised transaction schema uses `files` for every edit and create.
+  Legacy top-level single-file shorthand remains accepted at runtime but is
+  intentionally omitted from the schema to reduce fixed context.
 - The current stable protocol is `2025-11-25`; the server also supports
   `2025-06-18` and `2024-11-05`, but not the transitional `2025-03-26` batch
   protocol.

@@ -762,13 +762,15 @@ python skills/safe-edit/safe_edit.py batch --file path/to/file --ops-file ops.js
 ## 结构化多文件事务
 
 `transaction` 用一个 JSON 对象承载文件路径、正文、编码、行尾和编辑操作，
-避免每个文本字段分别做 shell 转义或 Base64。单个新文件可直接传入：
+避免每个文本字段分别做 shell 转义或 Base64。所有新调用（包括单文件）统一使用
+`files` 清单：
 
 ```json
-{"file": "src/new.py", "text": "print('ok')\n", "encoding": "utf-8", "lineEnding": "lf"}
+{"files": [{"file": "src/new.py", "action": "create", "text": "print('ok')\n", "encoding": "utf-8", "lineEnding": "lf"}]}
 ```
 
-多文件请求使用 `files` 清单：
+旧版顶层单文件 shorthand 仍在运行时保持兼容，但不再加入对外 schema，以减少
+固定上下文。多文件请求在同一清单中列出各文件：
 
 ```json
 {

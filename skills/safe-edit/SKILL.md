@@ -94,13 +94,12 @@ skipped no-op; do not retry it.
 
 Create only a requested task artifact. A new file needs `text`, an explicit
 `encoding`, and `lineEnding`; it must not exist and its parent must already
-exist. A single create may use top-level fields:
+exist. Use the `files` array for every call, including one create:
 
 ```json
-{"file":"new.txt","text":"content\n","encoding":"utf-8","lineEnding":"lf"}
+{"files":[{"file":"new.txt","action":"create","text":"content\n","encoding":"utf-8","lineEnding":"lf"}]}
 ```
 
-For related edits and creates, use the `files` array with `action: "create"`.
 After creation, reuse the returned `sha256` for later edits.
 
 ## Hashes and Failure Routing
