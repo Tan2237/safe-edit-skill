@@ -127,8 +127,11 @@ operation 只接受各操作已声明的字段；`old_string`、`expectedCount` 
 
 已有文件的解码默认自动探测，可用 `inputEncoding` 显式覆盖；`encoding` 在 edit
 中是输出编码，在 create 中是新建文件的显式编码。`safe_edit_stat` 返回的
-`encoding` 描述输入；同编码写回会保留原有 BOM。自动探测仅覆盖文档列出的
-UTF 与 GBK，其他编码必须显式指定，不能依赖内容猜测。
+`encoding` 描述输入；同编码写回会保留原有 BOM。自动探测覆盖文档列出的
+UTF 与 GBK，其他编码必须显式指定，不能依赖内容猜测。GBK 文件若因 Git
+冲突标记写入 UTF-8 分支名而混合编码，会自动以字节保持方式解码并标记
+`mixedEncoding: true`；其他混合编码可用 `inputEncoding: "latin-1"` 与
+`encoding: "latin-1"` 做字节保持编辑。
 
 dry-run 会先生成不可变 prepared plan，并为每个文件返回精简 `diff` 与
 `resultSha256`。只有计划成功进入有界缓存时，顶层才会返回一次性事务 ID；
@@ -587,6 +590,11 @@ python skills/safe-edit/safe_edit.py replace-lines \
 - `--offset-start +N/-N` - 相对锚点的起始偏移
 - `--offset-end +N/-N` - 相对锚点的结束偏移
 
+同一 `batch` 中若全部操作都是绝对行号操作（`insert`、`delete`、`delete-lines`
+和不带 `anchor_pattern` 的 `replace-lines`），行号统一按批处理输入文件解析，
+可以直接复用同一次读取得到的行号；混合批次仍按顺序逐条生效，前面的操作改变行数
+时后面的行号必须计入偏移，或改用 `anchor_pattern`。
+
 ## 可控空白匹配
 
 放宽匹配条件，但保持行为可控：
@@ -812,7 +820,9 @@ parent/target identity 和输入哈希，再直接写入计划字节，不重跑
 结构化 MCP 优先缓存该计划；超过 prepared 保留阈值时才缓存有界 JSON 请求并在
 确认时重新 prepare。dry-run 未显式设置 `diff` 时返回精简 diff：单文件最多 80 行、12,000 字符；
 整个 transaction 的 compact diff 另受 240 行、32,000 字符总预算约束，超限时
-通过 `diffBudget`、`diffTruncatedBy`、`diffOmitted` 显式标记。显式
+通过 `diffBudget`、`diffTruncatedBy`、`diffOmitted` 显式标记。超限的变更
+窗口按 `-` / `+` 直接抽样展示，省略部分用 `[removed lines omitted]` /
+`[added lines omitted]` 标记。显式
 `diff: true` 的文件在 `structuredContent` 中返回完整 diff，不消耗 compact
 总预算。工具结果超过 256 KiB 时，文本兼容 `content` 保留关键错误/恢复字段、
 按预算截断的 stat 文件哈希摘要，以及受事务预算约束的 compact diff 和截断标记。

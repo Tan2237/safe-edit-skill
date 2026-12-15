@@ -72,6 +72,28 @@ class TransactionDiffBudgetTests(unittest.TestCase):
         self.assertFalse(truncated)
         self.assertIn("+line 300 changed", text)
 
+    def test_manual_compact_hunk_keeps_sampled_equal_lines(self):
+        before = "\n".join(
+            ["header", "struct Old", "{", "    int old;"]
+            + [f"old {index}" for index in range(1200)]
+            + ["end"]
+        ) + "\n"
+        after = "\n".join(
+            ["header", "struct New", "{", "    int new;"]
+            + [f"new {index}" for index in range(1200)]
+            + ["end"]
+        ) + "\n"
+        text, truncated = se.generate_compact_diff(
+            Path("x.txt"), before, after, 3
+        )
+        self.assertTrue(truncated)
+        self.assertIn("-struct Old", text)
+        self.assertIn("+struct New", text)
+        self.assertIn("\n+{\n", text)
+        self.assertIn("+    int new;", text)
+        self.assertIn("-... [removed lines omitted]", text)
+        self.assertIn("+... [added lines omitted]", text)
+
     def test_limiter_still_reports_real_truncation(self):
         lines = [f"+ line {index}" for index in range(200)]
         text, truncated = se._limit_diff_lines(lines, 100, 50)

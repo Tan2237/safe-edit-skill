@@ -126,8 +126,9 @@ After creation, reuse the returned `sha256` for later edits.
   matching. Use `autoMatch` only for indentation or prose line-wrap drift, with
   counts and a dry-run. Fuzzy matching is a last resort after re-reading.
 - Prefer `edit` over `replace-lines`; use regex only when simpler operations
-  cannot do the job. Verify anchor uniqueness and re-query line numbers after
-  line-count changes. Check braces after structural edits.
+  cannot do the job. Verify anchor uniqueness. A batch of absolute line
+  operations resolves line numbers against the input file; mixed batches apply
+  sequentially. Check braces after structural edits.
 - Re-read, compile, or test to verify intent. Successful write verification
   confirms the payload received by the editing core, not semantic correctness.
 

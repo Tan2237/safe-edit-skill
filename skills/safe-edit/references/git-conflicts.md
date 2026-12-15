@@ -12,10 +12,16 @@ not the same as completing a semantic merge.
 4. Batch all conflicted files into one transaction. Use exact `old` fragments
    with `expected_count: 1`; do not use fuzzy or auto-match to resolve
    conflict markers.
-5. For a risky merge, use one dry-run with per-file `diff: true` when a full
+5. Git writes non-ASCII branch names as UTF-8 into conflict markers, which can
+   make a GBK file invalid in its own encoding. GBK files with UTF-8 conflict
+   markers are auto-detected with byte-preserving decoding
+   (`mixedEncoding: true`); remove marker lines with ASCII regex or line ops.
+   For other mixed encodings, use `inputEncoding`/`encoding` `latin-1` to
+   remove markers byte-for-byte, then re-stat before normal text edits.
+6. For a risky merge, use one dry-run with per-file `diff: true` when a full
    diff is needed, review it, then confirm only with its `transactionId`.
-6. Immediately after removing markers, build, compile, and run the targeted
+7. Immediately after removing markers, build, compile, and run the targeted
    tests. A file with no markers can still be semantically wrong.
-7. On `rollbackConflict`, `hash_mismatch`, or uncertain write state, re-read the
+8. On `rollbackConflict`, `hash_mismatch`, or uncertain write state, re-read the
    affected file and revalidate the context. Do not infer success from the
    absence of an error message.

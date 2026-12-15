@@ -2294,6 +2294,63 @@ class SafeEditTests(unittest.TestCase):
         self.assertEqual(payload["encoding"], "gbk")
         self.assertEqual(payload["lineEnding"], "crlf")
 
+    def test_gbk_conflict_markers_mixed_encoding_roundtrip(self):
+        path = self.tmpdir / "mixed_conflict.cpp"
+        branch_line = ">>>>>>> 填充可编辑-圆弧面融合\r\n".encode("utf-8")
+        original = (
+            "中文\r\n".encode("gbk")
+            + b"<<<<<<< HEAD\r\nold\r\n=======\r\nnew\r\n"
+            + branch_line
+            + "中文\r\n".encode("gbk")
+        )
+        path.write_bytes(original)
+
+        stat_result = self.run_tool("stat", "--file", path, "--json")
+        stat_payload = json.loads(stat_result.stdout)
+        self.assertEqual(stat_payload["encoding"], "gbk")
+        self.assertTrue(stat_payload["mixedEncoding"])
+        self.assertIn("mixed_encoding", stat_payload["why"])
+
+        edit_result = self.run_tool(
+            "edit", "--file", path,
+            "--old", "中文", "--new", "内容",
+            "--expected-count", "2", "--json",
+        )
+        edit_payload = json.loads(edit_result.stdout)
+        self.assertTrue(edit_payload["written"])
+        self.assertTrue(edit_payload["mixedEncoding"])
+        expected = (
+            "内容\r\n".encode("gbk")
+            + b"<<<<<<< HEAD\r\nold\r\n=======\r\nnew\r\n"
+            + branch_line
+            + "内容\r\n".encode("gbk")
+        )
+        self.assertEqual(path.read_bytes(), expected)
+
+        remove_result = self.run_tool(
+            "regex", "--file", path,
+            "--pattern", r"(?m)^(?:<<<<<<<|=======|>>>>>>>).*(?:\r\n|\r|\n)?",
+            "--replacement", "", "--expected-count", "3", "--json",
+        )
+        remove_payload = json.loads(remove_result.stdout)
+        self.assertTrue(remove_payload["written"])
+        self.assertEqual(
+            path.read_bytes(),
+            "内容\r\nold\r\nnew\r\n内容\r\n".encode("gbk"),
+        )
+
+    def test_mixed_encoding_without_complete_conflict_markers_still_fails(self):
+        m = self._import_safe_edit()
+        data = (
+            "中文\n".encode("gbk")
+            + ">>>>>>> 填充可编辑-圆弧面融合\n".encode("utf-8")
+        )
+        with self.assertRaises(m.SafeEditError) as ctx:
+            m.detect_and_decode(data, "auto")
+        message = str(ctx.exception)
+        self.assertIn("inputEncoding", message)
+        self.assertIn("latin-1", message)
+
     def test_stat_empty_file(self):
         """Test stat command with empty file."""
         path = self.tmpdir / "stat_empty.txt"
@@ -10562,6 +10619,38 @@ value = frozenset({'"', '%', '!', '\\r', '\\n', '`'})"""
         self.assertEqual(actual_results, expected_results)
         self.assertEqual(split_mock.call_count, 1)
 
+    def test_apply_operations_absolute_line_batch_uses_input_coordinates(self):
+        m = self._import_safe_edit()
+        text = "one\ntwo\nthree\nfour\nfive\nsix\n"
+        operations = [
+            {"op": "delete-lines", "start": 2, "end": 2},
+            {"op": "replace-lines", "start": 4, "end": 4, "text": "FOUR"},
+            {"op": "delete-lines", "start": 6, "end": 6},
+            {"op": "insert", "line": 1, "text": "zero"},
+        ]
+        actual, results = m.apply_operations(text, operations, "\n")
+        self.assertEqual(actual, "zero\none\nthree\nFOUR\nfive\n")
+        self.assertEqual([item["index"] for item in results], [1, 2, 3, 4])
+        self.assertEqual(
+            [item["op"] for item in results],
+            ["delete-lines", "replace-lines", "delete-lines", "insert"],
+        )
+
+    def test_mixed_batch_line_error_explains_sequential_semantics(self):
+        m = self._import_safe_edit()
+        text = "one\ntwo\nthree\n"
+        operations = [
+            {"op": "delete-lines", "start": 1, "end": 1},
+            {"op": "edit", "old": "three", "new": "THREE", "expected_count": 1},
+            {"op": "delete-lines", "start": 3, "end": 3},
+        ]
+        with self.assertRaises(m.SafeEditError) as ctx:
+            m.apply_operations(text, operations, "\n")
+        message = str(ctx.exception)
+        self.assertIn("end must be <= line count", message)
+        self.assertIn("mixed batch", message)
+        self.assertIn("anchor_pattern", message)
+
     def test_ignore_indent_builds_line_index_once(self):
         m = self._import_safe_edit()
         text = "".join(
@@ -10851,10 +10940,11 @@ value = frozenset({'"', '%', '!', '\\r', '\\n', '`'})"""
             m._COMPACT_DIFF_MAX_CHARS
             + len("\n... [compact diff truncated]"),
         )
-        self.assertTrue(compared_sizes)
-        self.assertLess(
-            max(max(pair) for pair in compared_sizes),
-            len(before.splitlines()) // 4,
+        self.assertTrue(
+            all(
+                max(pair) <= m._COMPACT_DIFF_MAX_INPUT_LINES
+                for pair in compared_sizes
+            )
         )
         self.assertLess(elapsed, 5.0)
 

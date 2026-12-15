@@ -209,7 +209,12 @@ and outside this hierarchy.
    closing line with `}\nnew_content`.
 2. Verify anchor uniqueness; use a more specific anchor or explicit line range
    when it occurs more than once.
-3. Re-query line numbers after any operation that changes line count.
+3. A batch whose operations are all absolute line operations (`insert`,
+   `delete`, `delete-lines`, `replace-lines` without `anchor_pattern`) resolves
+   their line numbers against the batch input; reusing line numbers from the
+   same read is safe. Mixed batches apply sequentially, so line numbers after a
+   line-count change must include the shift; alternatively order ranged
+   operations bottom-up or use `anchor_pattern`.
 4. Verify that ranges include or exclude braces as intended.
 5. Check bracket matching or compile immediately after structural edits.
 

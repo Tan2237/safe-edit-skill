@@ -191,6 +191,7 @@ class EncodingInfo:
     name: str
     codec: str
     bom: bytes = b""
+    errors: str = "strict"
 
 
 ENCODING_CODECS = {
@@ -2226,7 +2227,7 @@ def make_encoding_info(name: str, data: bytes = b"") -> EncodingInfo:
 
 def encoding_for_output(name: str, original: EncodingInfo) -> EncodingInfo:
     name = normalize_encoding(name)
-    if name == "preserve" or (name == original.name and original.bom):
+    if name == "preserve" or name == original.name:
         return original
     return make_encoding_info(name)
 
@@ -2238,14 +2239,14 @@ def strict_decode(data: bytes, info: EncodingInfo) -> str:
             fail(f"{info.name} BOM is missing")
         payload = data[len(info.bom) :]
     try:
-        return payload.decode(info.codec, errors="strict")
+        return payload.decode(info.codec, errors=info.errors)
     except UnicodeDecodeError as exc:
         fail(f"failed to decode as {info.name}: {exc}")
 
 
 def encode_text(text: str, info: EncodingInfo) -> bytes:
     try:
-        return info.bom + text.encode(info.codec, errors="strict")
+        return info.bom + text.encode(info.codec, errors=info.errors)
     except UnicodeEncodeError as exc:
         fail(f"failed to encode as {info.name}: {exc}")
 
@@ -2558,6 +2559,45 @@ def looks_like_utf16_without_bom(
         return None
 
 
+_CONFLICT_MARKER_LINE_BYTES_RE = re.compile(
+    rb"^(?:<{7}|={7}|>{7}|\|{7})(?:[ \t]|\r?\n|\r|$)"
+)
+
+
+def _decode_gbk_with_conflict_markers(data: bytes) -> Optional[str]:
+    """Decode GBK text whose git conflict-marker lines carry UTF-8 ref names.
+
+    Git writes branch names as UTF-8 into conflict markers. A GBK file with a
+    non-ASCII branch name therefore fails strict GBK decoding only on those
+    marker lines. Preserve just those bytes with surrogateescape so the file
+    can be edited normally and written back byte-for-byte.
+    """
+    chunks: List[str] = []
+    saw_open = False
+    saw_close = False
+    saw_undecodable = False
+    for line in data.splitlines(keepends=True):
+        if _CONFLICT_MARKER_LINE_BYTES_RE.match(line) is not None:
+            if line.startswith(b"<" * 7):
+                saw_open = True
+            elif line.startswith(b">" * 7):
+                saw_close = True
+            try:
+                chunk = line.decode("gbk", errors="strict")
+            except UnicodeDecodeError:
+                saw_undecodable = True
+                chunk = line.decode("gbk", errors="surrogateescape")
+            chunks.append(chunk)
+            continue
+        try:
+            chunks.append(line.decode("gbk", errors="strict"))
+        except UnicodeDecodeError:
+            return None
+    if not (saw_open and saw_close and saw_undecodable):
+        return None
+    return "".join(chunks)
+
+
 def detect_and_decode(
     data: bytes,
     requested: str,
@@ -2596,10 +2636,17 @@ def detect_and_decode(
         text = data.decode("gbk", errors="strict")
         return EncodingInfo("gbk", "gbk"), text
     except UnicodeDecodeError as exc:
+        mixed_text = _decode_gbk_with_conflict_markers(data)
+        if mixed_text is not None:
+            return (
+                EncodingInfo("gbk", "gbk", b"", "surrogateescape"),
+                mixed_text,
+            )
         fail(
             "unable to auto-detect encoding as UTF-8, UTF-8 BOM, "
-            "UTF-16 BOM/raw, or GBK; "
-            f"use --encoding to override ({exc})"
+            "UTF-16 BOM/raw, or GBK; use inputEncoding (--encoding) to "
+            "override source decoding, or latin-1 for byte-preserving edits "
+            f"of mixed-encoding files ({exc})"
         )
 
 
@@ -4890,6 +4937,25 @@ def _try_apply_exact_literal_batch(
     return ("".join(chunks), results)
 
 
+def _absolute_line_operation_span(
+    operation: Dict[str, Any],
+) -> Optional[Tuple[int, int]]:
+    op = str(
+        operation.get("op") or operation.get("command") or ""
+    ).replace("_", "-")
+    if op in ("insert", "delete"):
+        line = operation.get("line")
+        return (line, line) if type(line) is int else None
+    if op in ("delete-lines", "replace-lines"):
+        if operation.get("anchor_pattern"):
+            return None
+        start = operation.get("start")
+        end = operation.get("end")
+        if type(start) is int and type(end) is int:
+            return (start, end)
+    return None
+
+
 def apply_operations(
     text: str,
     operations: List[Dict[str, Any]],
@@ -4925,7 +4991,22 @@ def apply_operations(
     buffer = _OperationBuffer(text)
     results: List[Dict[str, Any]] = []
 
-    for index, operation in enumerate(operations, start=1):
+    spans = [_absolute_line_operation_span(op) for op in operations]
+    absolute_line_batch = bool(operations) and all(
+        span is not None for span in spans
+    )
+    indexed_operations = list(enumerate(operations, start=1))
+    if absolute_line_batch:
+        indexed_operations.sort(
+            key=lambda item: (
+                spans[item[0] - 1][0],
+                spans[item[0] - 1][1],
+                item[0],
+            ),
+            reverse=True,
+        )
+
+    for index, operation in indexed_operations:
         _validate_native_operation(operation)
         op_name = str(
             operation.get("op") or operation.get("command") or ""
@@ -5055,7 +5136,26 @@ def apply_operations(
         except SafeEditError as exc:
             setattr(exc, "_diagnostic_operation_index", index)
             setattr(exc, "_diagnostic_operation", operation)
-            setattr(exc, "_completed_operations", list(results))
+            setattr(
+                exc,
+                "_completed_operations",
+                sorted(results, key=lambda item: item["index"]),
+            )
+            message = str(exc)
+            if (
+                not absolute_line_batch
+                and results
+                and (
+                    "end must be <= line count" in message
+                    or "line must be between 1 and" in message
+                )
+            ):
+                exc.args = (
+                    f"{message}; line numbers in a mixed batch apply "
+                    "sequentially after earlier operations — include the line "
+                    "shift, order ranged operations bottom-up, or use "
+                    "anchor_pattern",
+                )
             raise
 
         operation_result = {
@@ -5068,6 +5168,7 @@ def apply_operations(
             operation_result["autoEolMatch"] = True
         results.append(operation_result)
 
+    results.sort(key=lambda item: item["index"])
     return buffer.as_text(), results
 
 def apply_post_transforms(text: str, args: argparse.Namespace, newline: str) -> str:
@@ -5632,24 +5733,13 @@ def _manual_compact_hunk(
     )
     rendered.extend(" " + line for line in prefix)
 
-    # Let difflib format only the already-bounded changed sample.  The custom
-    # hunk header above retains the real file line numbers and full span sizes.
-    sample_diff = difflib.unified_diff(
-        removed,
-        added,
-        n=0,
-        lineterm="",
-    )
-    in_hunk = False
-    for line in sample_diff:
-        if line.startswith("@@ "):
-            in_hunk = True
-            continue
-        if in_hunk:
-            rendered.append(line)
-
+    # The samples are already bounded and independently chosen from each side;
+    # diffing them can drop lines that happen to look equal and makes the
+    # preview misleading. Render the sampled lines literally instead.
+    rendered.extend("-" + line for line in removed)
     if removed_truncated:
         rendered.append("-... [removed lines omitted]")
+    rendered.extend("+" + line for line in added)
     if added_truncated:
         rendered.append("+... [added lines omitted]")
     rendered.extend(" " + line for line in suffix)
@@ -6754,6 +6844,7 @@ def inspect_target(path: Path, original: bytes, encoding: EncodingInfo, text: st
         "command": "inspect",
         "sizeBytes": len(original),
         "encoding": encoding.name,
+        "mixedEncoding": encoding.errors != "strict",
         "codec": encoding.codec,
         "hasBom": bool(encoding.bom),
         "bomBytes": encoding.bom.hex("-") if encoding.bom else "",
@@ -6812,6 +6903,9 @@ def _compute_edit_plan(encoding: EncodingInfo, text: str, path: Path,
             why.append("bom")
         if encoding.name not in ("utf-8", "utf-8-bom"):
             why.append(f"encoding_{encoding.name}")
+    if encoding.errors != "strict":
+        mode = "required"
+        why.append("mixed_encoding")
 
     # Check line endings — required level
     if newline_style is None:
@@ -6883,6 +6977,7 @@ def stat_target(
         "file": str(path),
         "command": "stat",
         "encoding": encoding.name,
+        "mixedEncoding": encoding.errors != "strict",
         "hasBom": bool(encoding.bom),
         "lineEnding": newline_style,
         "mixedLineEndings": mixed_line_endings,
@@ -12177,7 +12272,9 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             "file": str(path),
             "command": args.command,
             "encoding": encoding.name,
+            "mixedEncoding": encoding.errors != "strict",
             "outputEncoding": output_encoding.name,
+            "outputMixedEncoding": output_encoding.errors != "strict",
             "lineEnding": newline_style,
             "outputLineEnding": output_line_ending,
             "mixedLineEndings": mixed_line_endings,
