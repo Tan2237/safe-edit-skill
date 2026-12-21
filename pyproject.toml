@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Format-preserving safe text edits through CLI and persistent MCP tools"
 readme = "README.md"
 requires-python = ">=3.9"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 authors = [
   { name = "Tan2237", email = "tanyu2237@outlook.com" }

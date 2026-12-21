@@ -970,4 +970,4 @@ GitHub Actions 在 Windows、Linux、macOS 上分别运行 Python 3.9 与最新 
 
 ## 许可证
 
-MIT
+[MITNC-1.0](LICENSE)
