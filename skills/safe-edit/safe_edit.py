@@ -1287,21 +1287,6 @@ def _reuse_or_find_closest_match(
     return find_closest_match_result(text, expected)
 
 
-def _line_fragment_span(
-    text: str,
-    line_number: int,
-    fragment: str,
-) -> Optional[Tuple[int, int]]:
-    """Compatibility helper; fuzzy edit paths use FuzzyMatch directly."""
-    index = _build_fuzzy_text_index(text)
-    if line_number < 1 or line_number > len(index.lines):
-        return None
-    start = index.starts[line_number - 1]
-    if text[start:start + len(fragment)] != fragment:
-        return None
-    return start, len(fragment)
-
-
 def _candidate_start_intervals(
     text_lines: List[str],
     pattern_line_set: Set[str],
@@ -2400,14 +2385,6 @@ def _get_inode_lock_key(file_path: str) -> Optional[str]:
     )
 
 
-def _get_lock_keys(file_path: str) -> Tuple[str, ...]:
-    keys = {_get_lock_key(file_path)}
-    inode_key = _get_inode_lock_key(file_path)
-    if inode_key is not None:
-        keys.add(inode_key)
-    return tuple(sorted(keys))
-
-
 def check_fs_capability(target_file: str) -> Dict[str, Any]:
     """Detect filesystem capability without modifying the target file; use unique temp probes in parent.
 
@@ -2853,10 +2830,6 @@ def _iter_whitespace_spans(
     matcher = _compile_whitespace_literal(pattern)
     for match in matcher.finditer(text):
         yield match.start(), match.end() - match.start()
-
-
-def _find_whitespace_spans(text: str, pattern: str) -> List[Tuple[int, int]]:
-    return list(_iter_whitespace_spans(text, pattern))
 
 
 def _split_splitline_record(record: str) -> Tuple[str, str]:
@@ -6769,7 +6742,7 @@ def read_target(path: Path, max_bytes: int) -> bytes:
                 f"exceeding --max-bytes {max_bytes}"
             )
         with os.fdopen(fd, "rb", closefd=False) as handle:
-            data = handle.read(max_bytes + 1)
+            data = handle.read(before.st_size + 1)
         if len(data) > max_bytes:
             fail(
                 f"file exceeds --max-bytes {max_bytes} "
@@ -9225,7 +9198,7 @@ def _read_pinned_entry(
             )
         if capture_data:
             with os.fdopen(fd, "rb", closefd=False) as handle:
-                data = handle.read(max_bytes + 1)
+                data = handle.read(before.st_size + 1)
             total = len(data)
         else:
             digest = hashlib.sha256()
@@ -9540,52 +9513,12 @@ def _stage_pinned_bytes(
         journal.phase = "STAGED"
         return (name, finalized)
     fail("cannot allocate transaction staging file")
-def _cleanup_pinned_stage(
-    pin: _PreparedParentPin,
-    name: str,
-) -> None:
-    if not name:
-        return
-    try:
-        pin.unlink_entry(name)
-    except FileNotFoundError:
-        pass
 
 
 def _expect_pinned_absent(runtime: _PinnedPreparedPlan) -> None:
     plan = runtime.plan
     if runtime.pin.stat_entry(plan.basename) is not None:
         _fail_file_already_exists(Path(plan.path))
-
-
-def _assert_pinned_entry(
-    runtime: _PinnedPreparedPlan,
-    expected_identity: PreparedPathIdentity,
-    expected_sha256: str,
-) -> _PinnedEntrySnapshot:
-    plan = runtime.plan
-    snapshot = _read_pinned_entry(
-        runtime.pin,
-        plan.basename,
-        max(plan.max_bytes, len(plan.output)),
-        capture_data=False,
-    )
-    if (
-        snapshot.identity != expected_identity
-        or snapshot.identity.file_type != stat.S_IFREG
-    ):
-        fail(
-            "transaction target identity changed before mutation: "
-            f"{plan.path}"
-        )
-    if snapshot.sha256 != expected_sha256:
-        _fail_sha256_mismatch(
-            "SHA-256 mismatch before transaction mutation: "
-            f"{plan.path}",
-            expected_sha256,
-            snapshot.sha256,
-        )
-    return snapshot
 
 
 def _assert_pinned_snapshot_unchanged(
@@ -9615,23 +9548,6 @@ def _assert_pinned_snapshot_unchanged(
         setattr(conflict, "_transaction_publish_conflict", True)
         raise conflict
     return current
-
-
-def _record_transaction_cleanup_details(
-    exc: BaseException,
-    details: Iterable[str],
-) -> None:
-    additions = tuple(str(item) for item in details if str(item))
-    if not additions:
-        return
-    existing = tuple(
-        getattr(exc, "_transaction_cleanup_errors", ())
-    )
-    setattr(
-        exc,
-        "_transaction_cleanup_errors",
-        existing + additions,
-    )
 
 
 def _cleanup_owned_pinned_entry(
