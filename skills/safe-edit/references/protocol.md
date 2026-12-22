@@ -101,7 +101,9 @@ latest trusted `sha256`:
 - Populated by every successful `safe_edit_stat` (with or without `read`, in
   either `detail` mode) and refreshed after every successful non-dry-run
   transaction (including `transactionId` confirmations and `create` writes)
-  from core-verified file hashes. Host `Read` tools never touch it.
+  from core-verified file hashes under both the canonical target path key and
+  the request key used for lookup (for example a parent-directory symlink alias
+  when `followSymlink` is false). Host `Read` tools never touch it.
 - Consumed for `edit`/`batch` file items that omit `expectedSha256`. An explicit
   `expectedSha256` always wins and is never overwritten by cache. Invalid items
   are skipped by the materializer so standard validation still returns
@@ -125,17 +127,17 @@ Cache retention and eviction on failures follow the write outcome:
   false, including prepare-stage `hash_mismatch` and match failures). Cache is
   never advanced using `hash_mismatch`'s `actualSha256`; stale cached hashes keep
   failing closed with `hash_mismatch` until a fresh `stat` or explicit hash.
-- Evicted for affected target paths: commit-stage errors where
+- Evicted for affected target and request path keys: commit-stage errors where
   `_write_state_from_core_error` is `True` or `None` (partial/uncertain writes,
   lock/parent-pin failures without write markers), and unexpected internal
   errors with `write_attempted` not false.
 - Result serialization failure (`failureStage: "result_serialization"`) or
   error formatting failure (`failureStage: "error_serialization"`) after
-  execution evicts the target cache keys (passed internally on the exception
-  even after a `transactionId` pending entry was consumed) and clears the whole
-  cache when target keys cannot be determined. This prevents a client that
-  received an error for a committed `append` from retrying with the new cached
-  hash and appending twice.
+  execution evicts the target and request cache keys (passed internally on the
+  exception even after a `transactionId` pending entry was consumed) and clears
+  the whole cache when target keys cannot be determined. This prevents a client
+  that received an error for a committed `append` from retrying with the new
+  cached hash and appending twice.
 
 ## Prepared plans
 

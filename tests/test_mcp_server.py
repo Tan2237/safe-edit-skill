@@ -4341,6 +4341,148 @@ class StatReadAndSessionCacheTests(unittest.TestCase):
         self.assertTrue(edited.get("sessionCacheUsed"), msg=str(edited))
         self.assertTrue(edited.get("written"), msg=str(edited))
 
+    def test_parent_symlink_edits_refresh_request_and_real_cache_keys(self):
+        real_dir = self.root / "real"
+        real_dir.mkdir()
+        alias_dir = self.root / "alias"
+        try:
+            os.symlink(
+                str(real_dir), str(alias_dir), target_is_directory=True
+            )
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"directory symlinks are unavailable: {exc}")
+
+        def exercise(
+            name,
+            original,
+            first_old,
+            first_new,
+            first_expected,
+            second_old,
+            second_new,
+            final_expected,
+            confirm,
+        ):
+            real_file = real_dir / name
+            alias_file = alias_dir / name
+            real_file.write_bytes(original.encode("utf-8"))
+            _tool_call("safe_edit_stat", {"files": [str(alias_file)]})
+            alias_key = self._cache_key(alias_file)
+            real_key = self._cache_key(real_file)
+            self.assertNotEqual(alias_key, real_key)
+            first_payload = {
+                "files": [
+                    {
+                        "file": str(alias_file),
+                        "operations": [
+                            {
+                                "op": "edit",
+                                "old": first_old,
+                                "new": first_new,
+                                "expected_count": 1,
+                            }
+                        ],
+                    }
+                ]
+            }
+            if confirm:
+                first_payload["dryRun"] = True
+                preview = _tool_call(
+                    "safe_edit_transaction", first_payload
+                )["result"]["structuredContent"]
+                self.assertTrue(preview.get("dryRun"), msg=str(preview))
+                self.assertTrue(
+                    preview.get("sessionCacheUsed"), msg=str(preview)
+                )
+                self.assertEqual(
+                    real_file.read_bytes(), original.encode("utf-8")
+                )
+                first = _tool_call(
+                    "safe_edit_transaction",
+                    {"transactionId": preview["transactionId"]},
+                )["result"]["structuredContent"]
+                self.assertTrue(first.get("confirmed"), msg=str(first))
+            else:
+                first = _tool_call(
+                    "safe_edit_transaction", first_payload
+                )["result"]["structuredContent"]
+                self.assertTrue(
+                    first.get("sessionCacheUsed"), msg=str(first)
+                )
+            self.assertTrue(first.get("written"), msg=str(first))
+            self.assertEqual(
+                real_file.read_bytes(), first_expected.encode("utf-8")
+            )
+            first_sha = hashlib.sha256(
+                first_expected.encode("utf-8")
+            ).hexdigest()
+            self.assertEqual(
+                implementation._SESSION_HASH_CACHE[alias_key]["sha256"],
+                first_sha,
+            )
+            self.assertEqual(
+                implementation._SESSION_HASH_CACHE[real_key]["sha256"],
+                first_sha,
+            )
+
+            second = _tool_call(
+                "safe_edit_transaction",
+                {
+                    "files": [
+                        {
+                            "file": str(alias_file),
+                            "operations": [
+                                {
+                                    "op": "edit",
+                                    "old": second_old,
+                                    "new": second_new,
+                                    "expected_count": 1,
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )["result"]["structuredContent"]
+            self.assertTrue(second.get("sessionCacheUsed"), msg=str(second))
+            self.assertTrue(second.get("written"), msg=str(second))
+            self.assertEqual(
+                real_file.read_bytes(), final_expected.encode("utf-8")
+            )
+            final_sha = hashlib.sha256(
+                final_expected.encode("utf-8")
+            ).hexdigest()
+            self.assertEqual(
+                implementation._SESSION_HASH_CACHE[alias_key]["sha256"],
+                final_sha,
+            )
+            self.assertEqual(
+                implementation._SESSION_HASH_CACHE[real_key]["sha256"],
+                final_sha,
+            )
+
+        exercise(
+            "direct.txt",
+            "alpha\nbeta\ngamma\n",
+            "alpha",
+            "ALPHA",
+            "ALPHA\nbeta\ngamma\n",
+            "beta",
+            "BETA",
+            "ALPHA\nBETA\ngamma\n",
+            False,
+        )
+        exercise(
+            "confirmed.txt",
+            "one\ntwo\nthree\n",
+            "one",
+            "ONE",
+            "ONE\ntwo\nthree\n",
+            "two",
+            "TWO",
+            "ONE\nTWO\nthree\n",
+            True,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

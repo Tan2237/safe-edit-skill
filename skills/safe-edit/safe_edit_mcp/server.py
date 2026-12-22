@@ -1013,38 +1013,105 @@ def _remember_stat_session_cache(summary: Dict[str, Any]) -> None:
             _put_session_cache_entry(key, item["sha256"], item)
 
 
+def _prepared_plan_cache_keys(plan: Any) -> Tuple[str, ...]:
+    keys: List[str] = []
+    path_value = getattr(plan, "path", None)
+    if isinstance(path_value, str) and path_value:
+        keys.append(_session_cache_key(path_value, False))
+    if not bool(getattr(plan, "follow_symlink", False)):
+        requested_path = getattr(plan, "requested_path", None)
+        if isinstance(requested_path, str) and requested_path:
+            key = _session_cache_key(requested_path, False)
+            if key not in keys:
+                keys.append(key)
+    return tuple(keys)
+
+
+def _transaction_file_cache_keys(
+    item: Dict[str, Any],
+    req_item: Optional[Dict[str, Any]],
+    prepared: Any,
+    index: int,
+) -> Tuple[str, ...]:
+    if prepared is not None and index < len(prepared.plans):
+        return _prepared_plan_cache_keys(prepared.plans[index])
+    path_value = item.get("path")
+    if not isinstance(path_value, str) or not path_value:
+        path_value = item.get("file")
+    if (
+        (not isinstance(path_value, str) or not path_value)
+        and req_item is not None
+    ):
+        path_value = req_item.get("file")
+    if not isinstance(path_value, str) or not path_value:
+        return ()
+    follow = False
+    if (
+        req_item is not None
+        and isinstance(req_item.get("followSymlink"), bool)
+    ):
+        follow = req_item["followSymlink"]
+    keys = [_session_cache_key(path_value, follow)]
+    if not follow and req_item is not None:
+        requested_path = req_item.get("file")
+        if isinstance(requested_path, str) and requested_path:
+            key = _session_cache_key(requested_path, False)
+            if key not in keys:
+                keys.append(key)
+    return tuple(keys)
+
+
 def _remember_transaction_session_cache(
     summary: Dict[str, Any],
     prepared: Any,
     arguments: Dict[str, Any],
-) -> None:
+) -> FrozenSet[str]:
     files = summary.get("files")
     if not isinstance(files, list):
-        return
+        return frozenset()
     req_files = arguments.get("files")
+    remembered: List[str] = []
     for index, item in enumerate(files):
         if not isinstance(item, dict) or not _is_valid_digest(item.get("sha256")):
             continue
         req_item = (
             req_files[index]
-            if isinstance(req_files, list) and index < len(req_files) and isinstance(req_files[index], dict)
+            if isinstance(req_files, list)
+            and index < len(req_files)
+            and isinstance(req_files[index], dict)
             else None
         )
-        if prepared is not None and index < len(prepared.plans):
-            key = _session_cache_key(prepared.plans[index].path, False)
-        else:
-            path_value = item.get("path")
-            if not isinstance(path_value, str) or not path_value:
-                path_value = item.get("file")
-            if (not isinstance(path_value, str) or not path_value) and req_item is not None:
-                path_value = req_item.get("file")
-            if not isinstance(path_value, str) or not path_value:
-                continue
-            follow = False
-            if req_item is not None and isinstance(req_item.get("followSymlink"), bool):
-                follow = req_item["followSymlink"]
-            key = _session_cache_key(path_value, follow)
-        _put_session_cache_entry(key, item["sha256"], item)
+        for key in _transaction_file_cache_keys(
+            item, req_item, prepared, index
+        ):
+            _put_session_cache_entry(key, item["sha256"], item)
+            if key not in remembered:
+                remembered.append(key)
+    return frozenset(remembered)
+
+
+def _transaction_argument_cache_keys(arguments: Any) -> FrozenSet[str]:
+    keys: List[str] = []
+    if not isinstance(arguments, dict):
+        return frozenset()
+    files = arguments.get("files")
+    if not isinstance(files, list):
+        return frozenset()
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        path_value = entry.get("file")
+        if not isinstance(path_value, str) or not path_value:
+            continue
+        fs = entry.get("followSymlink")
+        follow = fs if isinstance(fs, bool) else False
+        for key in (
+            _session_cache_key(path_value, follow),
+            _session_cache_key(path_value, True),
+        ):
+            if key not in keys:
+                keys.append(key)
+    return frozenset(keys)
 
 
 def _extract_request_cache_keys(
@@ -1086,10 +1153,12 @@ def _pending_cache_keys(pending: Dict[str, Any]) -> Optional[FrozenSet[str]]:
     try:
         prepared = pending.get("prepared")
         if prepared is not None and getattr(prepared, "plans", None):
-            return frozenset(
-                _session_cache_key(plan.path, False)
-                for plan in prepared.plans
-            )
+            keys: List[str] = []
+            for plan in prepared.plans:
+                for key in _prepared_plan_cache_keys(plan):
+                    if key not in keys:
+                        keys.append(key)
+            return frozenset(keys)
         raw = pending.get("argumentsJson")
         if isinstance(raw, bytes):
             cached_args = json.loads(raw)
@@ -1288,7 +1357,12 @@ def _configure_match_options(
     args.fuzzy_workers = value
 
 
-def execute_tool(name: str, raw_arguments: Any) -> Dict[str, Any]:
+def execute_tool(
+    name: str,
+    raw_arguments: Any,
+    *,
+    _cache_keys_out: Optional[List[FrozenSet[str]]] = None,
+) -> Dict[str, Any]:
     """Execute one tool call with an already-decoded request object."""
     _prune_pending_transactions()
     arguments = _require_arguments(raw_arguments)
@@ -1458,9 +1532,11 @@ def execute_tool(name: str, raw_arguments: Any) -> Dict[str, Any]:
                 summary["transactionId"] = confirmation_id
                 summary["confirmed"] = True
             if confirmation_id is not None or not summary.get("dryRun", True):
-                _remember_transaction_session_cache(
+                remembered_keys = _remember_transaction_session_cache(
                     summary, prepared, arguments
                 )
+                if _cache_keys_out is not None and remembered_keys:
+                    _cache_keys_out.append(remembered_keys)
             if session_cache_used:
                 summary["sessionCacheUsed"] = True
         except Exception as err:
@@ -1474,11 +1550,19 @@ def execute_tool(name: str, raw_arguments: Any) -> Dict[str, Any]:
                 evict = err.write_attempted is not False
             else:
                 evict = True
+            eviction_keys = tx_cache_keys
+            extra_keys = _transaction_argument_cache_keys(arguments)
+            if extra_keys:
+                eviction_keys = (
+                    extra_keys
+                    if eviction_keys is None
+                    else eviction_keys | extra_keys
+                )
             try:
-                if evict and tx_cache_keys is not None:
-                    _evict_session_cache_keys(tx_cache_keys)
-                if tx_cache_keys is not None:
-                    setattr(err, "_session_cache_keys", tx_cache_keys)
+                if evict and eviction_keys is not None:
+                    _evict_session_cache_keys(eviction_keys)
+                if eviction_keys is not None:
+                    setattr(err, "_session_cache_keys", eviction_keys)
             except Exception:
                 pass
             raise
@@ -2725,8 +2809,11 @@ def handle_message(message: Any) -> Optional[Dict[str, Any]]:
             return _rpc_error(request_id, -32602, "Invalid params")
         arguments = params.get("arguments")
         detail = _response_detail(name, arguments)
+        cache_keys_out: List[FrozenSet[str]] = []
         try:
-            summary = execute_tool(name, arguments)
+            summary = execute_tool(
+                name, arguments, _cache_keys_out=cache_keys_out
+            )
         except ToolInputError as error:
             result = _tool_failure(error, name)
         except ToolExecutionError as error:
@@ -2759,11 +2846,14 @@ def handle_message(message: Any) -> Optional[Dict[str, Any]]:
                 result = _tool_result(summary, detail=detail)
             except Exception as error:
                 try:
-                    _apply_serialization_cache_cleanup(
-                        _resolve_serialization_eviction_keys(
+                    eviction_keys = (
+                        cache_keys_out[-1]
+                        if cache_keys_out
+                        else _resolve_serialization_eviction_keys(
                             name, arguments, None, summary
                         )
                     )
+                    _apply_serialization_cache_cleanup(eviction_keys)
                 except Exception:
                     pass
                 result = _internal_tool_failure(
