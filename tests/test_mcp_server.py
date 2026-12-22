@@ -4313,7 +4313,7 @@ class StatReadAndSessionCacheTests(unittest.TestCase):
         link = self.root / "keyed-link.txt"
         self.assertEqual(
             implementation._session_cache_key(str(link), True),
-            implementation._session_cache_key(str(target)),
+            implementation._session_cache_key(str(target), True),
         )
         _tool_call(
             "safe_edit_stat",
@@ -4368,7 +4368,7 @@ class StatReadAndSessionCacheTests(unittest.TestCase):
             real_file.write_bytes(original.encode("utf-8"))
             _tool_call("safe_edit_stat", {"files": [str(alias_file)]})
             alias_key = self._cache_key(alias_file)
-            real_key = self._cache_key(real_file)
+            real_key = self._cache_key(real_file, True)
             self.assertNotEqual(alias_key, real_key)
             first_payload = {
                 "files": [
