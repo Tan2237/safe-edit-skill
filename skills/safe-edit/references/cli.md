@@ -46,6 +46,14 @@ The returned `files` array contains each file's `editStrategy` and `sha256`.
 Cache both. The selected strategy is locked for the lifetime of the file; never
 switch editing mechanisms after a command failure.
 
+Object entries in `stat-many` payloads also accept `read: true` with optional
+`startLine`/`endLine` or `aroundPattern`/`contextLines` to include a bounded
+`content` window and `readWindow` from the same snapshot (2000 body characters
+per line with original EOL preserved, 250 lines / 16,384 characters per file by
+default, 500 lines / 32,768 characters with explicit ranges, and a shared 49,152
+character budget). CLI `stat-many` returns content but never populates an MCP
+session hash cache.
+
 For an explicitly requested deletion, pass the returned `sha256` and containing
 workspace root to `remove-file`. Never remove a directory or symbolic link.
 

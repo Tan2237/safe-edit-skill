@@ -50,6 +50,21 @@ file before deletion. A `create` failure on an existing file may stream at most
 must not be converted automatically into an edit; inspect the existing file
 first.
 
+## Session hash guards
+
+`hash_guard_required` (`failureClass: RE_READ_REQUIRED`, `statRequired: true`)
+means `expectedSha256` was omitted for a file this MCP server process has not
+cached through `safe_edit_stat` or a prior successful write. Do not resend the
+same payload; run `safe_edit_stat` (or `read: true` to read the code window) and
+re-issue the edit.
+
+When a cached hash fallback fails with `hash_mismatch`, the server keeps the old
+cache entry and never adopts `actualSha256` on your behalf. Re-read or check the
+changed context, then either pass the verified `actualSha256` explicitly or run
+`safe_edit_stat` again. After `result_serialization` or other `statRequired: true`
+outcomes, affected cache entries were evicted; re-stat before retrying
+non-idempotent operations such as `append` or `prepend`.
+
 ## Match options
 
 | Option | Effect | When to use |

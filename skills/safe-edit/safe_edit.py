@@ -7629,6 +7629,364 @@ def run_preflight(args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
+STAT_READ_LINE_MAX_CHARS = 2000
+STAT_READ_DEFAULT_MAX_LINES = 250
+STAT_READ_DEFAULT_MAX_CHARS = 16 * 1024
+STAT_READ_RANGE_MAX_LINES = 500
+STAT_READ_RANGE_MAX_CHARS = 32 * 1024
+STAT_READ_TOTAL_MAX_CHARS = 48 * 1024
+STAT_READ_MIN_GUARANTEE_CHARS = 2 * 1024
+STAT_READ_GUARANTEE_MAX_FILES = (
+    STAT_READ_TOTAL_MAX_CHARS // STAT_READ_MIN_GUARANTEE_CHARS
+)
+_STAT_READ_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+
+
+def _split_line_eol(line: str) -> Tuple[str, str]:
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith(("\n", "\r")):
+        return line[:-1], line[-1]
+    return line, ""
+
+
+def _normalize_stat_read_options(
+    options: Dict[str, Any], label: str
+) -> Optional[Dict[str, Any]]:
+    read = options.get("read", False)
+    if not isinstance(read, bool):
+        fail(f"{label} read must be a boolean")
+    window_keys = (
+        "startLine",
+        "endLine",
+        "aroundPattern",
+        "contextLines",
+    )
+    if not read:
+        if any(key in options for key in window_keys):
+            fail(f"{label} window fields require read: true")
+        return None
+
+    has_start = "startLine" in options
+    has_end = "endLine" in options
+    if has_start != has_end:
+        fail(f"{label} startLine and endLine must be provided together")
+    for key in ("startLine", "endLine"):
+        if key in options and (
+            type(options[key]) is not int or options[key] < 1
+        ):
+            fail(f"{label}.{key} must be a positive integer")
+    if has_start and options["startLine"] > options["endLine"]:
+        fail(f"{label}.startLine must be <= endLine")
+
+    has_pattern = "aroundPattern" in options
+    if has_pattern:
+        pattern = options["aroundPattern"]
+        if not isinstance(pattern, str) or not pattern:
+            fail(f"{label}.aroundPattern must be a non-empty string")
+        if "\n" in pattern or "\r" in pattern:
+            fail(f"{label}.aroundPattern must be a single-line string")
+        if has_start:
+            fail(
+                f"{label} startLine/endLine cannot be combined "
+                "with aroundPattern"
+            )
+    if "contextLines" in options:
+        if not has_pattern:
+            fail(f"{label} contextLines requires aroundPattern")
+        if (
+            type(options["contextLines"]) is not int
+            or options["contextLines"] < 0
+        ):
+            fail(f"{label}.contextLines must be a non-negative integer")
+
+    return {
+        "startLine": options.get("startLine") if has_start else None,
+        "endLine": options.get("endLine") if has_end else None,
+        "aroundPattern": options.get("aroundPattern") if has_pattern else None,
+        "contextLines": options.get("contextLines", 40),
+        "explicitRange": has_start,
+    }
+
+
+def _stat_read_window_draft(
+    text: str, read_spec: Dict[str, Any], line_count: int
+) -> Dict[str, Any]:
+    lines = _STAT_READ_LINE_RE.findall(text)
+    pattern = read_spec.get("aroundPattern")
+    match_line = None
+    match_count = None
+
+    if pattern is not None:
+        matches = [
+            index + 1
+            for index, line in enumerate(lines)
+            if pattern in _split_line_eol(line)[0]
+        ]
+        match_count = len(matches)
+        if match_count == 0:
+            return {
+                "kind": "empty",
+                "start": 1,
+                "reqEnd": 0,
+                "totalLines": line_count,
+                "patternNotFound": True,
+                "matchCount": 0,
+                "cappedLines": [],
+                "cappedTruncated": [],
+                "windowLinesTotal": 0,
+                "limitTruncated": False,
+                "demand": 0,
+            }
+        match_line = matches[0]
+        context_lines = read_spec.get("contextLines", 40)
+        start = max(1, match_line - context_lines)
+        end = min(match_line + context_lines, line_count)
+    elif read_spec.get("explicitRange"):
+        start = read_spec["startLine"]
+        end = min(read_spec["endLine"], line_count)
+    else:
+        start = 1
+        end = line_count
+
+    if line_count == 0 or start > line_count:
+        return {
+            "kind": "empty",
+            "start": start,
+            "reqEnd": start - 1,
+            "totalLines": line_count,
+            "patternNotFound": False,
+            "matchLine": match_line,
+            "matchCount": match_count,
+            "cappedLines": [],
+            "cappedTruncated": [],
+            "windowLinesTotal": 0,
+            "limitTruncated": False,
+            "demand": 0,
+        }
+
+    window_raw = lines[start - 1:end]
+    base = {
+        "start": start,
+        "reqEnd": end,
+        "totalLines": line_count,
+        "patternNotFound": False,
+        "matchLine": match_line,
+        "matchCount": match_count,
+    }
+    if "\x00" in "".join(window_raw):
+        return {
+            **base,
+            "kind": "nul",
+            "cappedLines": [],
+            "cappedTruncated": [],
+            "windowLinesTotal": 0,
+            "limitTruncated": False,
+            "demand": 0,
+        }
+
+    window_out: List[str] = []
+    window_trunc: List[bool] = []
+    for line in window_raw:
+        body, eol = _split_line_eol(line)
+        was_truncated = len(body) > STAT_READ_LINE_MAX_CHARS
+        line_out = (
+            body[:STAT_READ_LINE_MAX_CHARS] + eol
+            if was_truncated
+            else line
+        )
+        window_out.append(line_out)
+        window_trunc.append(was_truncated)
+
+    if read_spec.get("explicitRange"):
+        max_lines = STAT_READ_RANGE_MAX_LINES
+        max_chars = STAT_READ_RANGE_MAX_CHARS
+    else:
+        max_lines = STAT_READ_DEFAULT_MAX_LINES
+        max_chars = STAT_READ_DEFAULT_MAX_CHARS
+
+    capped_lines: List[str] = []
+    capped_trunc: List[bool] = []
+    used_chars = 0
+    for line_out, was_trunc in zip(window_out, window_trunc):
+        if (
+            len(capped_lines) >= max_lines
+            or used_chars + len(line_out) > max_chars
+        ):
+            break
+        capped_lines.append(line_out)
+        capped_trunc.append(was_trunc)
+        used_chars += len(line_out)
+
+    return {
+        **base,
+        "kind": "normal",
+        "cappedLines": capped_lines,
+        "cappedTruncated": capped_trunc,
+        "windowLinesTotal": len(window_out),
+        "limitTruncated": len(capped_lines) < len(window_out),
+        "demand": used_chars,
+    }
+
+
+def _water_fill(demands_sub: List[int], budget: int) -> List[int]:
+    alloc = [0] * len(demands_sub)
+    remaining = int(budget)
+    if remaining <= 0:
+        return alloc
+    if sum(demands_sub) <= remaining:
+        return list(demands_sub)
+    active = list(range(len(demands_sub)))
+    while active and remaining > 0:
+        fair = remaining // len(active)
+        locked = [i for i in active if demands_sub[i] <= fair]
+        if not locked:
+            for i in active:
+                alloc[i] = fair
+            remaining -= fair * len(active)
+            for i in active[:remaining]:
+                alloc[i] += 1
+            remaining = 0
+            break
+        for i in locked:
+            alloc[i] = demands_sub[i]
+            remaining -= demands_sub[i]
+        locked_set = set(locked)
+        active = [i for i in active if i not in locked_set]
+    return alloc
+
+
+def _allocate_stat_read_budget(
+    demands: List[int], kinds: List[str]
+) -> List[int]:
+    alloc = [0] * len(demands)
+    eligible = [
+        i
+        for i, demand in enumerate(demands)
+        if kinds[i] == "normal" and demand > 0
+    ]
+    if not eligible:
+        return alloc
+    total_demand = sum(demands[i] for i in eligible)
+    if total_demand <= STAT_READ_TOTAL_MAX_CHARS:
+        for i in eligible:
+            alloc[i] = demands[i]
+        return alloc
+
+    if len(eligible) <= STAT_READ_GUARANTEE_MAX_FILES:
+        filled = _water_fill(
+            [demands[i] for i in eligible],
+            STAT_READ_TOTAL_MAX_CHARS,
+        )
+        for position, index in enumerate(eligible):
+            alloc[index] = filled[position]
+        return alloc
+
+    guarantee = [0] * len(demands)
+    for index in eligible[:STAT_READ_GUARANTEE_MAX_FILES]:
+        guarantee[index] = min(
+            demands[index], STAT_READ_MIN_GUARANTEE_CHARS
+        )
+    remaining = STAT_READ_TOTAL_MAX_CHARS - sum(guarantee)
+    unsat = [
+        index
+        for index in eligible
+        if guarantee[index] < demands[index]
+    ]
+    if remaining > 0 and unsat:
+        extra = _water_fill(
+            [demands[index] - guarantee[index] for index in unsat],
+            remaining,
+        )
+        for position, index in enumerate(unsat):
+            guarantee[index] += extra[position]
+    return guarantee
+
+
+def _finalize_stat_read(
+    draft: Dict[str, Any], alloc_chars: int
+) -> Dict[str, Any]:
+    kind = draft["kind"]
+    window: Dict[str, Any] = {
+        "startLine": draft["start"],
+        "requestedEndLine": draft["reqEnd"],
+        "totalLines": draft["totalLines"],
+        "hasTruncatedLines": False,
+    }
+
+    if kind == "empty":
+        if draft.get("patternNotFound"):
+            window["patternNotFound"] = True
+            window["matchCount"] = 0
+        return {"content": "", "readWindow": window}
+
+    if kind == "nul":
+        window["omittedReason"] = "nul-bytes"
+        if draft.get("matchLine") is not None:
+            window["matchLine"] = draft["matchLine"]
+            window["matchCount"] = draft["matchCount"]
+        return {"readWindow": window}
+
+    lines = draft["cappedLines"]
+    truncated_flags = draft["cappedTruncated"]
+    alloc = max(0, int(alloc_chars))
+    kept: List[str] = []
+    kept_trunc: List[bool] = []
+    used = 0
+    for line, was_truncated in zip(lines, truncated_flags):
+        if used + len(line) > alloc:
+            break
+        kept.append(line)
+        kept_trunc.append(was_truncated)
+        used += len(line)
+
+    if not kept:
+        window["truncatedByBudget"] = True
+        return {
+            "readWindow": window,
+            "contentOmittedByBudget": True,
+        }
+
+    end_line = draft["start"] + len(kept) - 1
+    window["endLine"] = end_line
+    window["hasTruncatedLines"] = any(kept_trunc)
+    if len(kept) < len(lines):
+        window["truncatedByBudget"] = True
+    if draft["limitTruncated"]:
+        window["truncatedByLimit"] = True
+    if len(kept) < draft["windowLinesTotal"] and end_line < draft["totalLines"]:
+        window["nextStartLine"] = end_line + 1
+    if draft.get("matchLine") is not None:
+        window["matchLine"] = draft["matchLine"]
+        window["matchCount"] = draft["matchCount"]
+    return {"content": "".join(kept), "readWindow": window}
+
+
+def _apply_stat_read_drafts(results: List[Dict[str, Any]]) -> None:
+    drafts = [
+        item.get("_readDraft")
+        for item in results
+        if isinstance(item, dict)
+    ]
+    if not any(draft is not None for draft in drafts):
+        return
+    demands = [
+        draft["demand"] if isinstance(draft, dict) else 0
+        for draft in drafts
+    ]
+    kinds = [
+        draft["kind"] if isinstance(draft, dict) else "none"
+        for draft in drafts
+    ]
+    allocations = _allocate_stat_read_budget(demands, kinds)
+    for index, item in enumerate(results):
+        draft = item.pop("_readDraft", None)
+        if draft is not None:
+            item.update(
+                _finalize_stat_read(draft, allocations[index])
+            )
+
+
 def run_stat_many(args: argparse.Namespace) -> Dict[str, Any]:
     return run_stat_many_payload(args, load_request_payload(args))
 
@@ -7679,6 +8037,9 @@ def run_stat_many_payload(
         else:
             child.max_bytes = args.max_bytes
         child._fs_capability_cache = capability_cache
+        child._stat_read = _normalize_stat_read_options(
+            options, f"stat-many file request {index}"
+        )
         try:
             results.append(run(child))
         except SafeEditError as exc:
@@ -7686,6 +8047,8 @@ def run_stat_many_payload(
             setattr(exc, "_diagnostic_file", file_value)
             setattr(exc, "_diagnostic_command", "stat-many")
             raise
+
+    _apply_stat_read_drafts(results)
 
     return {
         "ok": True,
@@ -11609,6 +11972,8 @@ def run_transaction_payload(
             "_diagnostic_dry_run",
             bool(getattr(args, "dry_run", False)),
         )
+        setattr(exc, "_transaction_written", False)
+        setattr(exc, "_transaction_partial_write", False)
         raise
     if args.dry_run:
         args._prepared_transaction = prepared
@@ -12062,7 +12427,15 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 )
         encoding, text = detect_and_decode(original, args.encoding)
         capability = _cached_fs_capability(args, str(path))
-        return stat_target(path, original, encoding, text, capability)
+        stat_result = stat_target(
+            path, original, encoding, text, capability
+        )
+        read_spec = getattr(args, "_stat_read", None)
+        if read_spec is not None:
+            stat_result["_readDraft"] = _stat_read_window_draft(
+                text, read_spec, stat_result["lineCount"]
+            )
+        return stat_result
 
     # Sandbox capability detection
     cap = _cached_fs_capability(args, str(path))

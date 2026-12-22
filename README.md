@@ -92,8 +92,10 @@ codex plugin add safe-edit-skill@safe-edit
 `.mcp.json`。插件启用后提供三个工具：
 
 - `safe_edit_preflight`：检查 Python、临时目录、锁和目标目录能力。
-- `safe_edit_stat`：一次检查一个或多个文件，返回 `editStrategy` 与 SHA-256。
+- `safe_edit_stat`：一次检查一个或多个文件，返回 `editStrategy` 与 SHA-256；
+  对对象项传 `read: true` 时可在同一次文件快照中返回有界代码片段与 `readWindow`。
 - `safe_edit_transaction`：直接接收 `old`、`new`、`text` 和 `operations`，
+  支持省略 `expectedSha256` 使用服务端会话哈希缓存兜底（显式哈希优先），
   dry-run 先生成不可变 prepared plan；只有结果成功进入有界缓存时才返回一次性
   `transactionId`，有效期最长 10 分钟。
 
@@ -132,6 +134,51 @@ UTF 与 GBK，其他编码必须显式指定，不能依赖内容猜测。GBK �
 冲突标记写入 UTF-8 分支名而混合编码，会自动以字节保持方式解码并标记
 `mixedEncoding: true`；其他混合编码可用 `inputEncoding: "latin-1"` 与
 `encoding: "latin-1"` 做字节保持编辑。
+
+#### 一次读取片段与哈希（`stat` 的 `read` 模式）
+
+改代码前如果还需要看目标片段，优先用 `safe_edit_stat` 的 `read: true` 替代
+「宿主 Read + `safe_edit_stat`」两步，一次拿到与 `sha256` 严格同一文件快照的
+`content`（不加行号前缀、保留原始 CRLF/LF 行尾），并自动把 `sha256` 写入
+MCP 常驻进程内的会话哈希缓存。宿主内置 Read 工具不会写服务端缓存。
+
+第 1 轮（`safe_edit_stat`）：
+
+```json
+{"files":[{"file":"src/a.py","read":true,"aroundPattern":"def target","contextLines":15}],"detail":"compact"}
+```
+
+第 2 轮（`safe_edit_transaction` 可省略 `expectedSha256`，直接由会话缓存补入并在提交时复验整文件 SHA-256）：
+
+```json
+{"detail":"compact","files":[{"file":"src/a.py","operations":[{"op":"edit","old":"def target(x):\n    return 1","new":"def target(x):\n    return 2","expected_count":1}]}]}
+```
+
+读取窗口与防撑爆预算（预算均按字符数计）：
+
+| 层级 | 规则 |
+|---|---|
+| 窗口选择 | 默认从第 1 行起；显式 `startLine`/`endLine`（须成对、`startLine <= endLine`，闭区间）与 `aroundPattern`（单行字面量子串、非正则、取首个命中行，配 `contextLines` 默认上下各 40 行）互斥；窗口参数必须与 `read: true` 一起用 |
+| 单行截断 | 行正文（不含 EOL）上限 2,000 字符；超长正文切到前 2,000 字符后完整保留原 EOL（CRLF 不会切成孤立 CR），不注入标记文本，并标 `hasTruncatedLines: true` |
+| 单文件上限 | 默认 250 行 / 16,384 字符；显式 `startLine`+`endLine` 放宽到 500 行 / 32,768 字符；截短时标 `truncatedByLimit: true` 并给 `nextStartLine` |
+| 批次总预算 | 所有 `read: true` 文件共享 49,152（48 KiB）字符：空窗口和 NUL 省略窗口不占预算；需求总和超预算时，≤24 个候选文件走 Water-filling 均分，>24 个文件先给前 24 个非空文件最多 2,048 字符保底，再把剩余及富余额度给未满足文件做 Water-filling，全部按完整行边界截取 |
+
+输出标记约定：
+
+- 窗口正常返回：`content` + `readWindow`（含 `startLine`、`requestedEndLine`、`endLine`、`totalLines`、`hasTruncatedLines`，可选 `nextStartLine`、`matchLine`/`matchCount`、`truncatedByLimit`/`truncatedByBudget`）。未截断行或不跨截断点的原文片段可直接复制为 `old`；**`hasTruncatedLines: true` 时的截断行（或跨截断点拼接文本）不得作为 `old`**。
+- 空窗口（B1 空文件/`startLine > lineCount`，B2 `aroundPattern` 未命中）：`content: ""` 和空窗口 `readWindow`（`requestedEndLine = startLine - 1`；B2 另带 `patternNotFound: true`、`matchCount: 0`），不带 `endLine` 或预算省略标记。空窗口优先于 NUL 判定，窗口之外的 NUL 不影响本窗口输出。
+- 预算省略（C1）：窗口非空但配额连一行完整行都放不下（含配额为 0 或小额正配额小于首行）时省略 `content`，返回 `contentOmittedByBudget: true` 和 `readWindow.truncatedByBudget: true`（此时 `sha256` 等哈希元数据仍有效）。
+- NUL 省略（C2）：非空窗口内部含 `\x00` 时省略 `content` 并标 `readWindow.omittedReason: "nul-bytes"`，不标 `contentOmittedByBudget`。
+
+会话哈希缓存与直写边界规则：
+
+- 缓存由每次成功的 `safe_edit_stat`（无论是否 `read`、`compact` 或 `full`）和每次成功的非 dryRun 事务写入（含 `transactionId` 确认与 create 新文件）刷新；容量上限 1,024 项，超出淘汰最旧条目。
+- `safe_edit_transaction` 的 edit/batch 条目显式传 `expectedSha256` 时永远优先（即使过期也不被缓存覆盖）；省略时查本会话缓存，命中则补入并继续走原有完整文件 SHA-256 校验与提交复验，结果带 `sessionCacheUsed: true`。服务端不支持也**不允许**从未读取/缓存过的文件凭锚点盲写。
+- 未命中缓存的省略哈希请求在 core 执行前整体拒绝（磁盘零写入），返回 `isError: true` 与 `failureReason: "hash_guard_required"`、`failureClass: "RE_READ_REQUIRED"`、`statRequired: true` 及 `missingSha256Files`；此时先调用 `safe_edit_stat`（可用 `read: true`）再重试。
+- `hash_mismatch` 时服务端不会把 `actualSha256` 写进缓存；缓存里的旧哈希继续保留，下次仍安全失败（fail-closed），直到重新 `stat` 或显式传经核对的 `actualSha256`。prepare 阶段失败和 `dryRun` 失败保留缓存；提交写入/回滚不确定或内部异常会驱逐本次目标文件缓存。
+- `dryRun` 在生成 `transactionId` 前就已把 `expectedSha256` 物化进缓存请求/prepared plan，因此 `transactionId` 确认不依赖会话缓存后续状态。
+- 防重复写入保护：如果写入已执行但结果序列化失败（`result_serialization`）或错误格式化失败（`error_serialization`），服务端会驱逐目标文件缓存（无法确定目标时清空整个会话缓存），返回 `statRequired: true`。此时**必须先重新 `stat` 核对文件再重试** `append`/`prepend` 等非幂等操作，切勿直接盲重试。
+- 直写（默认 `dryRun: false`）白名单：单文件局部 `edit`、`expected_count: 1`、有新鲜哈希（刚 `stat` 或成功写入）、未开 `autoMatch`/`fuzzy`（默认 `autoEolMatch` 允许）。触发 `dryRun: true` 的红线：跨多文件批量（如 ≥3 文件）、开启 `autoMatch`/`fuzzy`、多匹配或无上限正则替换、不确定的行级结构修改。
 
 dry-run 会先生成不可变 prepared plan，并为每个文件返回精简 `diff` 与
 `resultSha256`。只有计划成功进入有界缓存时，顶层才会返回一次性事务 ID；
@@ -271,16 +318,17 @@ MCP 结构化工具可用时，所有已有文件编辑都使用 `safe_edit_tran
 
 ### 工作流硬规则
 
-1. 相关文件一次批量 `safe_edit_stat`，缓存每个 `sha256`。
-2. 成功写入后直接复用返回的 `sha256`；仅在重建无哈希、写阶段可能失败或结果不确定时重新 stat。
-3. 风险修改只做一次 `dryRun`；确认只发 `{"transactionId":"..."}`，不重传 files/options；放弃时只发 `{"cancelTransactionId":"..."}`，不会写入。
+1. 相关文件一次批量 `safe_edit_stat`，缓存每个 `sha256`；需要同时读代码片段时在对象项加 `read: true`（一次返回片段与哈希并写入服务端会话缓存）。
+2. 成功写入后直接复用返回的 `sha256`（服务端会话缓存也会同步刷新）；省略 `expectedSha256` 仅限本服务已 `stat` 或写过的文件，未缓存须先 `stat`。仅在重建无哈希、写阶段可能失败或结果不确定时重新 stat。
+3. 单文件精确 `edit`（`expected_count: 1`、新鲜哈希、无 `autoMatch`/`fuzzy`）默认直写；风险修改（多文件批量、`autoMatch`/`fuzzy`、多匹配正则或不确定行修改）只做一次 `dryRun`；确认只发 `{"transactionId":"..."}`，不重传 files/options；放弃时只发 `{"cancelTransactionId":"..."}`，不会写入。
 4. 同一请求不重复 preview；token 过期或已消费时重新 stat 并开启新预演。
 5. compact diff 有事务总预算（240 行 / 32,000 字符），检查 `diffBudget`、`diffTruncatedBy`、`diffOmitted`；需要完整 diff 时只对指定文件设 `diff: true`。
 6. 正常 stat 和 transaction 使用 `detail: "compact"` 精简成功结果，保留编辑哈希、预览 diff 和异常写入状态；错误始终完整返回。只用 transactionId 确认时会沿用预览的 detail；需要诊断或编码元数据时改用 `detail: "full"`（默认）。
 
 | 场景 | 调用次数 |
 |---|---|
-| 普通单文件编辑 | 2：stat + transaction |
+| 普通单文件编辑（宿主 Read 已读代码） | 2：stat + transaction |
+| 需要先看代码片段再编辑（`stat` `read: true`） | 2：stat(read) + transaction |
 | 需要预演的修改 | 3：stat + dryRun + transactionId 确认 |
 | 成功写入后的重复 stat | 0 |
 
@@ -825,9 +873,13 @@ parent/target identity 和输入哈希，再直接写入计划字节，不重跑
 `[added lines omitted]` 标记。显式
 `diff: true` 的文件在 `structuredContent` 中返回完整 diff，不消耗 compact
 总预算。工具结果超过 256 KiB 时，文本兼容 `content` 保留关键错误/恢复字段、
-按预算截断的 stat 文件哈希摘要，以及受事务预算约束的 compact diff 和截断标记。
+按预算截断的 stat 文件哈希摘要（对 `read: true` 结果还会在 240 KiB 预览预算内
+尽量保留各文件片段并附 `readWindow`，放不下的片段在兼容文本中标记
+`contentOmittedByBudget: true`，`structuredContent` 不受影响），以及受事务预算
+约束的 compact diff 和截断标记。
 默认 `detail: "full"` 的 `structuredContent` 是完整结果；显式使用
-`detail: "compact"` 时，`content` 与 `structuredContent` 均为精简成功结果，
+`detail: "compact"` 时，`content` 与 `structuredContent` 均为精简成功结果
+（`read: true` 项会保留 `content`、`readWindow`、`encoding`、`lineEnding` 等编辑所需字段），
 错误响应不受影响，调用方可先审查再确认。
 
 每个输出先在已 pin 的父目录内写入随机隐藏 sibling stage，完成全部字节写入、文件
@@ -897,8 +949,8 @@ GitHub Actions 在 Windows、Linux、macOS 上分别运行 Python 3.9 与最新 
 | 选项 | 说明 |
 | --- | --- |
 | `safe_edit_preflight` | 常驻结构化工具：检查运行时、临时目录、锁和目标目录能力 |
-| `safe_edit_stat` | 常驻结构化工具：批量检查文件并返回 SHA-256 |
-| `safe_edit_transaction` | 常驻结构化工具：直接传递正文并执行受保护事务 |
+| `safe_edit_stat` | 常驻结构化工具：批量检查文件并返回 SHA-256，可选 `read: true` 同快照返回有界片段并填充会话缓存 |
+| `safe_edit_transaction` | 常驻结构化工具：直接传递正文并执行受保护事务，已缓存文件可省略 `expectedSha256` |
 | `preflight` | CLI 回退：检查运行时、载荷传输、临时目录、锁和目标目录能力 |
 | `stat-many` | 在一个进程内检查多个文件并返回逐文件摘要和 SHA-256 |
 | `transaction` | 结构化多文件预演、写入和失败回滚 |

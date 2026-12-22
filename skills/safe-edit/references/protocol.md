@@ -31,6 +31,111 @@ MCP limits, or error envelopes. It does not replace the hard rules in
   `statRequired` is true, stat every target before retrying. When
   `transactionIdConsumed` is true, never reuse that token.
 
+## Stat read windows and budgets
+
+`safe_edit_stat` (and CLI `stat-many` payload items) accepts `read: true` on
+object file items to return a text window plus `sha256` computed from the exact
+same file read snapshot. Pure string path entries always mean `read: false`.
+Window options require `read: true`:
+
+- `startLine` and `endLine` (positive integers, 1-based inclusive): must appear
+together with `startLine <= endLine`; mutually exclusive with `aroundPattern`.
+- `aroundPattern` (non-empty single-line literal substring, never regex): anchors
+the window on its first matching line; optional `contextLines` (non-negative
+integer, default 40) sets lines above/below. Requires `read: true` and forbids
+`startLine`/`endLine`.
+
+`content` keeps each line's original EOL (CRLF/LF/CR) without line-number
+prefixes. Untruncated lines and fragments not crossing a truncation point can be
+copied directly as `edit.old`. Budgets (all measured in Python characters):
+
+- Per-line body limit: `2000` characters (excludes EOL). Longer bodies are cut to
+  the first 2000 characters with their complete original EOL appended; no marker
+  text is injected and CRLF is never split. Truncated lines (and text crossing
+  their cut point) must never be used as `old`; they are flagged by
+  `hasTruncatedLines: true`.
+- Single-file cap: 250 lines and 16,384 characters by default; 500 lines and
+  32,768 characters when explicit `startLine`/`endLine` are given. Capped output
+  sets `truncatedByLimit: true` and provides `nextStartLine` for continuation.
+- Total batch budget: 49,152 characters (48 KiB). Windows are capped per file
+  first to compute `demand[i]`, then:
+  - Only non-empty normal windows with `demand > 0` compete for budget; empty
+    windows and NUL-omitted windows get `alloc = 0` without budget flags.
+  - Up to 24 eligible files use Water-filling over the 49,152 character budget.
+  - More than 24 eligible files use Min-Guarantee + Water-filling: first 24
+    eligible files get `min(demand, 2048)`, then remaining budget (including
+    unused guarantee surplus) is Water-filled over unsatisfied eligible files.
+  - Allocation cuts only on whole-line boundaries. A non-empty normal window
+    whose allocation fits zero complete lines (zero quota or a tiny positive
+    quota smaller than its first line) returns no `content` and sets
+    `contentOmittedByBudget: true` plus `truncatedByBudget: true` (case C1).
+
+`readWindow` is always present on `read: true` items and always has `startLine`,
+`requestedEndLine`, `totalLines`, and `hasTruncatedLines`; `endLine` is present
+only when non-empty `content` is returned. Window outcome classes:
+
+| Case | Condition | Fields and `content` |
+|---|---|---|
+| A | Non-empty normal window with budgeted content | `endLine`, plus `nextStartLine` when more window lines remain; `truncatedByBudget` / `truncatedByLimit` / `matchLine` / `matchCount` when applicable; `content` non-empty |
+| B1 | Empty window: `lineCount == 0` or `startLine > lineCount` | `startLine` (never pulled down), `requestedEndLine = startLine - 1`, `hasTruncatedLines: false`; `content: ""`; no `endLine`/`nextStartLine` |
+| B2 | `aroundPattern` has zero matches | `startLine: 1`, `requestedEndLine: 0`, `patternNotFound: true`, `matchCount: 0`, `hasTruncatedLines: false`; `content: ""` |
+| C1 | Non-empty normal window with zero budgeted complete lines | `startLine`, `requestedEndLine = E`, `truncatedByBudget: true`, `hasTruncatedLines: false`, no `endLine`/`nextStartLine`; `content` omitted, `contentOmittedByBudget: true` |
+| C2 | Non-empty window containing NUL in its window lines | `startLine`, `requestedEndLine = E`, `omittedReason: "nul-bytes"`, `hasTruncatedLines: false`; `content` omitted; `contentOmittedByBudget` is not set |
+
+B1/B2 are classified before NUL checks, and NUL outside the returned window does
+not trigger C2. Budget-omitted or NUL-omitted items still return valid `sha256`.
+`detail: "compact"` keeps `file`, `sha256`, `editStrategy`, `encoding`,
+`lineEnding`, `lineCount`, `readWindow`, `content` (when present), and
+`contentOmittedByBudget` (when present) on read items, and keeps the three legacy
+fields on non-read items. When a result exceeds 256 KiB, the compatibility `content`
+text uses a bounded read preview that keeps per-file hashes and `readWindow`
+within a 240 KiB budget and marks preview-level budget omissions.
+
+## Session hash cache
+
+The long-lived stdio MCP server keeps an in-memory bounded `OrderedDict` (max
+1024 entries, oldest evicted) mapping canonical resolved path keys
+(`normcase` of the resolved target path) to the latest trusted `sha256`:
+
+- Populated by every successful `safe_edit_stat` (with or without `read`, in
+  either `detail` mode) and refreshed after every successful non-dry-run
+  transaction (including `transactionId` confirmations and `create` writes)
+  from core-verified file hashes. Host `Read` tools never touch it.
+- Consumed for `edit`/`batch` file items that omit `expectedSha256`. An explicit
+  `expectedSha256` always wins and is never overwritten by cache. Invalid items
+  are skipped by the materializer so standard validation still returns
+  `validation_error`.
+- Cache miss for any omitted-hash edit item rejects the whole call before core
+  execution with `ToolExecutionError` (`failureReason: "hash_guard_required"`,
+  `failureClass: "RE_READ_REQUIRED"`, `statRequired: true`, `written: false`,
+  `missingSha256Files`, `recommendedAction.type: "run_safe_edit_stat"`). This is
+  not blind anchor-only writing; injected hashes are still checked against full
+  file SHA-256 during prepare and commit.
+- `dryRun` materializes `expectedSha256` into the cached request/prepared plan
+  before issuing `transactionId`, so token-only confirmation never depends on
+  the session cache afterwards. The result reports `sessionCacheUsed: true`
+  (also in compact mode) when implicit cache hashes were used.
+
+Cache retention and eviction on failures follow the write outcome:
+
+- Preserved unchanged: validation errors (`validation_error`), `hash_guard_required`,
+  token lookup/cancel errors, `dryRun` preview failures, and confirmed no-write
+  `SafeEditError`s (`_transaction_written` and `_transaction_partial_write` both
+  false, including prepare-stage `hash_mismatch` and match failures). Cache is
+  never advanced using `hash_mismatch`'s `actualSha256`; stale cached hashes keep
+  failing closed with `hash_mismatch` until a fresh `stat` or explicit hash.
+- Evicted for affected target paths: commit-stage errors where
+  `_write_state_from_core_error` is `True` or `None` (partial/uncertain writes,
+  lock/parent-pin failures without write markers), and unexpected internal
+  errors with `write_attempted` not false.
+- Result serialization failure (`failureStage: "result_serialization"`) or
+  error formatting failure (`failureStage: "error_serialization"`) after
+  execution evicts the target cache keys (passed internally on the exception
+  even after a `transactionId` pending entry was consumed) and clears the whole
+  cache when target keys cannot be determined. This prevents a client that
+  received an error for a committed `append` from retrying with the new cached
+  hash and appending twice.
+
 ## Prepared plans
 
 - Both structured and CLI paths build an immutable prepared plan before commit.

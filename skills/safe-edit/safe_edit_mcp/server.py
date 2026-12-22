@@ -3,6 +3,7 @@
 
 import copy
 import json
+from collections import OrderedDict
 import math
 import os
 import re
@@ -10,7 +11,7 @@ import secrets
 import sys
 import time
 import traceback
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 import safe_edit as core
 
@@ -44,6 +45,8 @@ MAX_COMPAT_FILES_BYTES = 64 * 1024
 MAX_COMPAT_ERROR_MESSAGE_CHARS = 512
 MAX_COMPAT_LABEL_CHARS = 128
 MAX_COMPAT_FILE_CHARS = 1024
+MAX_SESSION_HASH_CACHE_ENTRIES = 1024
+MAX_COMPAT_READ_FILES_BYTES = 240 * 1024
 COMPAT_SMALL_FIELDS = (
     "dryRun",
     "failureReason",
@@ -66,6 +69,7 @@ COMPAT_RETRY_FIELDS = (
 )
 SERVER_INSTANCE_ID = secrets.token_hex(8)
 _PENDING_TRANSACTIONS: Dict[str, Dict[str, Any]] = {}
+_SESSION_HASH_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 
 
 class ToolInputError(Exception):
@@ -147,6 +151,11 @@ _STAT_FILE_KEYS = frozenset(
         "followSymlink",
         "maxBytes",
         "expectedSha256",
+        "read",
+        "startLine",
+        "endLine",
+        "aroundPattern",
+        "contextLines",
     }
 )
 _TRANSACTION_ARGUMENT_KEYS = frozenset(
@@ -358,6 +367,51 @@ def _validate_stat_file(item: Any, index: int) -> None:
         item, "maxBytes", label, MAX_FILE_BYTES
     )
     _validate_sha256(item, "expectedSha256", label)
+    _validate_boolean(item, "read", label)
+    read = item.get("read", False)
+    window_keys = (
+        "startLine",
+        "endLine",
+        "aroundPattern",
+        "contextLines",
+    )
+    if not read:
+        if any(key in item for key in window_keys):
+            raise ToolInputError(
+                f"{label} window fields require read: true"
+            )
+        return
+    has_start = "startLine" in item
+    has_end = "endLine" in item
+    if has_start != has_end:
+        raise ToolInputError(
+            f"{label}.startLine and endLine must be provided together"
+        )
+    _validate_positive_integer(item, "startLine", label)
+    _validate_positive_integer(item, "endLine", label)
+    if has_start and item["startLine"] > item["endLine"]:
+        raise ToolInputError(f"{label}.startLine must be <= endLine")
+    if "aroundPattern" in item:
+        _require_non_empty_string(item, "aroundPattern", label, required=True)
+        pattern = item["aroundPattern"]
+        if "\n" in pattern or "\r" in pattern:
+            raise ToolInputError(
+                f"{label}.aroundPattern must be a single-line string"
+            )
+        if has_start:
+            raise ToolInputError(
+                f"{label} startLine/endLine cannot be combined with aroundPattern"
+            )
+    if "contextLines" in item:
+        value = item["contextLines"]
+        if type(value) is not int or value < 0:
+            raise ToolInputError(
+                f"{label}.contextLines must be a non-negative integer"
+            )
+        if "aroundPattern" not in item:
+            raise ToolInputError(
+                f"{label}.contextLines requires aroundPattern"
+            )
 
 
 def _validate_detail(arguments: Dict[str, Any]) -> None:
@@ -901,6 +955,226 @@ def _consume_pending_transaction(transaction_id: str) -> Dict[str, Any]:
     return pending
 
 
+def _session_cache_key(file_value: str, follow_symlink: bool = False) -> str:
+    abs_path = os.path.abspath(file_value)
+    try:
+        target = core.resolve_target_path(
+            abs_path, follow_symlink
+        ).resolve(strict=False)
+        return os.path.normcase(str(target))
+    except Exception:
+        return os.path.normcase(abs_path)
+
+
+def _put_session_cache_entry(
+    key: str, sha256: str, summary_item: Dict[str, Any]
+) -> None:
+    entry: Dict[str, Any] = {"sha256": sha256}
+    for field in ("encoding", "lineEnding", "sizeBytes"):
+        value = summary_item.get(field)
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            entry[field] = value
+    _SESSION_HASH_CACHE.pop(key, None)
+    _SESSION_HASH_CACHE[key] = entry
+    while len(_SESSION_HASH_CACHE) > MAX_SESSION_HASH_CACHE_ENTRIES:
+        _SESSION_HASH_CACHE.popitem(last=False)
+
+
+def _evict_session_cache_keys(keys: FrozenSet[str]) -> None:
+    for key in keys:
+        _SESSION_HASH_CACHE.pop(key, None)
+
+
+def _is_valid_digest(value: Any) -> bool:
+    return isinstance(value, str) and _SHA256_RE.fullmatch(value) is not None
+
+
+def _remember_stat_session_cache(summary: Dict[str, Any]) -> None:
+    files = summary.get("files")
+    if not isinstance(files, list):
+        return
+    for item in files:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("file"), str)
+            and item["file"]
+            and _is_valid_digest(item.get("sha256"))
+        ):
+            key = _session_cache_key(item["file"], False)
+            _put_session_cache_entry(key, item["sha256"], item)
+
+
+def _remember_transaction_session_cache(
+    summary: Dict[str, Any],
+    prepared: Any,
+    arguments: Dict[str, Any],
+) -> None:
+    files = summary.get("files")
+    if not isinstance(files, list):
+        return
+    req_files = arguments.get("files")
+    for index, item in enumerate(files):
+        if not isinstance(item, dict) or not _is_valid_digest(item.get("sha256")):
+            continue
+        req_item = (
+            req_files[index]
+            if isinstance(req_files, list) and index < len(req_files) and isinstance(req_files[index], dict)
+            else None
+        )
+        if prepared is not None and index < len(prepared.plans):
+            key = _session_cache_key(prepared.plans[index].path, False)
+        else:
+            path_value = item.get("path")
+            if not isinstance(path_value, str) or not path_value:
+                path_value = item.get("file")
+            if (not isinstance(path_value, str) or not path_value) and req_item is not None:
+                path_value = req_item.get("file")
+            if not isinstance(path_value, str) or not path_value:
+                continue
+            follow = False
+            if req_item is not None and isinstance(req_item.get("followSymlink"), bool):
+                follow = req_item["followSymlink"]
+            key = _session_cache_key(path_value, follow)
+        _put_session_cache_entry(key, item["sha256"], item)
+
+
+def _extract_request_cache_keys(
+    name: str, arguments: Any, summary: Any = None
+) -> Optional[FrozenSet[str]]:
+    try:
+        pairs: List[Tuple[str, bool]] = []
+        if isinstance(summary, dict) and isinstance(summary.get("files"), list):
+            for item in summary["files"]:
+                if isinstance(item, dict):
+                    path_val = item.get("path")
+                    if not isinstance(path_val, str) or not path_val:
+                        path_val = item.get("file")
+                    if isinstance(path_val, str) and path_val:
+                        fs = item.get("followSymlink")
+                        pairs.append((path_val, fs if isinstance(fs, bool) else False))
+        if isinstance(arguments, dict):
+            files = arguments.get("files")
+            if isinstance(files, list):
+                for entry in files:
+                    if isinstance(entry, str) and entry:
+                        pairs.append((entry, False))
+                    elif isinstance(entry, dict):
+                        fv = entry.get("file")
+                        if isinstance(fv, str) and fv:
+                            fs = entry.get("followSymlink")
+                            pairs.append((fv, fs if isinstance(fs, bool) else False))
+            fv = arguments.get("file")
+            if isinstance(fv, str) and fv:
+                pairs.append((fv, False))
+        if not pairs:
+            return None
+        return frozenset(_session_cache_key(p, f) for p, f in pairs)
+    except Exception:
+        return None
+
+
+def _pending_cache_keys(pending: Dict[str, Any]) -> Optional[FrozenSet[str]]:
+    try:
+        prepared = pending.get("prepared")
+        if prepared is not None and getattr(prepared, "plans", None):
+            return frozenset(
+                _session_cache_key(plan.path, False)
+                for plan in prepared.plans
+            )
+        raw = pending.get("argumentsJson")
+        if isinstance(raw, bytes):
+            cached_args = json.loads(raw)
+            return _extract_request_cache_keys("safe_edit_transaction", cached_args)
+    except Exception:
+        pass
+    return None
+
+
+def _materialize_transaction_hashes(
+    arguments: Dict[str, Any]
+) -> Tuple[Dict[str, Any], bool]:
+    files = arguments.get("files")
+    if not isinstance(files, list):
+        return arguments, False
+
+    new_files: List[Any] = []
+    missing: List[str] = []
+    used_cache = False
+    for item in files:
+        if not isinstance(item, dict):
+            new_files.append(item)
+            continue
+        file_value = item.get("file")
+        if not isinstance(file_value, str) or not file_value:
+            new_files.append(item)
+            continue
+        action = item.get("action")
+        is_edit = action in ("edit", "batch") or (
+            action is None
+            and isinstance(item.get("operations"), list)
+            and "text" not in item
+        )
+        if not is_edit or "expectedSha256" in item:
+            new_files.append(item)
+            continue
+        fs = item.get("followSymlink")
+        follow = fs if isinstance(fs, bool) else False
+        entry = _SESSION_HASH_CACHE.get(_session_cache_key(file_value, follow))
+        if entry is not None and _is_valid_digest(entry.get("sha256")):
+            copied = dict(item)
+            copied["expectedSha256"] = entry["sha256"]
+            new_files.append(copied)
+            used_cache = True
+        else:
+            new_files.append(item)
+            missing.append(file_value)
+
+    if missing:
+        shown = ", ".join(path[:100] for path in missing[:3])
+        raise ToolExecutionError(
+            "missing expectedSha256 and no session hash cache entry for "
+            f"{len(missing)} file(s); call safe_edit_stat first: {shown}",
+            reason="hash_guard_required",
+            details={
+                "failureClass": "RE_READ_REQUIRED",
+                "statRequired": True,
+                "written": False,
+                "partialWrite": False,
+                "missingSha256Files": missing[:16],
+                "recommendedAction": {
+                    "type": "run_safe_edit_stat",
+                    "confidence": 0.99,
+                },
+            },
+        )
+
+    materialized = dict(arguments)
+    materialized["files"] = new_files
+    return materialized, used_cache
+
+
+def _resolve_serialization_eviction_keys(
+    name: str,
+    arguments: Any,
+    error: Optional[BaseException] = None,
+    summary: Any = None,
+) -> Optional[FrozenSet[str]]:
+    keys = getattr(error, "_session_cache_keys", None) if error is not None else None
+    if keys is not None:
+        return keys
+    return _extract_request_cache_keys(name, arguments, summary)
+
+
+def _apply_serialization_cache_cleanup(keys: Optional[FrozenSet[str]]) -> None:
+    try:
+        if keys is None:
+            _SESSION_HASH_CACHE.clear()
+        else:
+            _evict_session_cache_keys(keys)
+    except Exception:
+        pass
+
+
 def _set_positive_int(
     args: Any,
     arguments: Dict[str, Any],
@@ -1040,8 +1314,12 @@ def execute_tool(name: str, raw_arguments: Any) -> Dict[str, Any]:
             failure_stage="stat_execution",
             write_attempted=False,
         )
+        _remember_stat_session_cache(summary)
     elif name == "safe_edit_transaction":
         arguments = _normalize_transaction_arguments(arguments)
+        arguments, session_cache_used = _materialize_transaction_hashes(
+            arguments
+        )
         _validate_transaction_arguments(arguments)
         cancellation_id = arguments.get("cancelTransactionId")
         if cancellation_id is not None:
@@ -1064,95 +1342,134 @@ def execute_tool(name: str, raw_arguments: Any) -> Dict[str, Any]:
                     (time.perf_counter_ns() - started) / 1_000_000, 3
                 ),
             }
-        confirmation_id = arguments.get("transactionId")
+
+        tx_cache_keys: Optional[FrozenSet[str]] = frozenset()
+        is_preview = False
         pending = None
         prepared = None
-        if confirmation_id is not None:
-            if (
-                not isinstance(confirmation_id, str)
-                or not confirmation_id
-            ):
-                raise ToolInputError(
-                    "transactionId must be a non-empty string"
+        try:
+            confirmation_id = arguments.get("transactionId")
+            if confirmation_id is not None:
+                if (
+                    not isinstance(confirmation_id, str)
+                    or not confirmation_id
+                ):
+                    raise ToolInputError(
+                        "transactionId must be a non-empty string"
+                    )
+                if set(arguments) != {"transactionId"}:
+                    raise ToolInputError(
+                        "confirm with transactionId only; do not resend files or options"
+                    )
+                pending = _run_tool_stage(
+                    lambda: _consume_pending_transaction(confirmation_id),
+                    failure_stage="confirmation_cache_lookup",
+                    write_attempted=False,
                 )
-            if set(arguments) != {"transactionId"}:
-                raise ToolInputError(
-                    "confirm with transactionId only; do not resend files or options"
-                )
-            pending = _run_tool_stage(
-                lambda: _consume_pending_transaction(confirmation_id),
-                failure_stage="confirmation_cache_lookup",
-                write_attempted=False,
-            )
-            prepared = pending.get("prepared")
-            if prepared is None:
-                arguments_json = pending.get("argumentsJson")
-                if not isinstance(arguments_json, bytes):
-                    raise ToolInternalError(
-                        RuntimeError("cached transaction is invalid"),
+                prepared = pending.get("prepared")
+                tx_cache_keys = _pending_cache_keys(pending)
+                if prepared is None:
+                    arguments_json = pending.get("argumentsJson")
+                    if not isinstance(arguments_json, bytes):
+                        raise ToolInternalError(
+                            RuntimeError("cached transaction is invalid"),
+                            failure_stage="confirmation_cache_restore",
+                            write_attempted=False,
+                            transaction_id_consumed=True,
+                        )
+                    arguments = _run_tool_stage(
+                        lambda: _require_arguments(json.loads(arguments_json)),
                         failure_stage="confirmation_cache_restore",
                         write_attempted=False,
                         transaction_id_consumed=True,
                     )
-                arguments = _run_tool_stage(
-                    lambda: _require_arguments(json.loads(arguments_json)),
-                    failure_stage="confirmation_cache_restore",
-                    write_attempted=False,
-                    transaction_id_consumed=True,
+                    _run_tool_stage(
+                        lambda: _validate_transaction_arguments(arguments),
+                        failure_stage="confirmation_cache_restore",
+                        write_attempted=False,
+                        transaction_id_consumed=True,
+                    )
+                    if tx_cache_keys is None:
+                        tx_cache_keys = _extract_request_cache_keys(
+                            "safe_edit_transaction", arguments
+                        )
+            else:
+                tx_cache_keys = _extract_request_cache_keys(
+                    "safe_edit_transaction", arguments
                 )
-                _run_tool_stage(
-                    lambda: _validate_transaction_arguments(arguments),
-                    failure_stage="confirmation_cache_restore",
-                    write_attempted=False,
-                    transaction_id_consumed=True,
-                )
+                is_preview = arguments.get("dryRun", False) is True
 
-        if prepared is not None:
-            summary = _run_tool_stage(
-                lambda: core.commit_prepared_transaction(prepared),
-                failure_stage="transaction_commit",
-                write_attempted=None,
-                transaction_id_consumed=True,
-            )
-        else:
-            args = _fresh_args("transaction")
-            _configure_common(args, arguments)
-            _configure_match_options(args, arguments)
-            dry_run = arguments.get("dryRun", False)
-            if not isinstance(dry_run, bool):
-                raise ToolInputError("dryRun must be a boolean")
-            args.dry_run = dry_run
-            summary = _run_tool_stage(
-                lambda: core.run_transaction_payload(
-                    args, {"files": _require_files(arguments)}
-                ),
-                failure_stage=(
-                    "transaction_preview"
-                    if dry_run
-                    else "transaction_commit"
-                ),
-                write_attempted=False if dry_run else None,
-                transaction_id_consumed=(
-                    True if confirmation_id is not None else False
-                ),
-            )
-            if dry_run:
-                transaction_id = _run_tool_stage(
-                    lambda: _remember_pending_transaction(
-                        arguments,
-                        getattr(args, "_prepared_transaction", None),
+            if prepared is not None:
+                summary = _run_tool_stage(
+                    lambda: core.commit_prepared_transaction(prepared),
+                    failure_stage="transaction_commit",
+                    write_attempted=None,
+                    transaction_id_consumed=True,
+                )
+            else:
+                args = _fresh_args("transaction")
+                _configure_common(args, arguments)
+                _configure_match_options(args, arguments)
+                dry_run = arguments.get("dryRun", False)
+                if not isinstance(dry_run, bool):
+                    raise ToolInputError("dryRun must be a boolean")
+                args.dry_run = dry_run
+                summary = _run_tool_stage(
+                    lambda: core.run_transaction_payload(
+                        args, {"files": _require_files(arguments)}
                     ),
-                    failure_stage="confirmation_cache_store",
-                    write_attempted=False,
+                    failure_stage=(
+                        "transaction_preview"
+                        if dry_run
+                        else "transaction_commit"
+                    ),
+                    write_attempted=False if dry_run else None,
+                    transaction_id_consumed=(
+                        True if confirmation_id is not None else False
+                    ),
                 )
-                summary["transactionId"] = transaction_id
-                summary["transactionExpiresInSeconds"] = (
-                    PENDING_TRANSACTION_TTL_SECONDS
-                )
+                if dry_run:
+                    transaction_id = _run_tool_stage(
+                        lambda: _remember_pending_transaction(
+                            arguments,
+                            getattr(args, "_prepared_transaction", None),
+                        ),
+                        failure_stage="confirmation_cache_store",
+                        write_attempted=False,
+                    )
+                    summary["transactionId"] = transaction_id
+                    summary["transactionExpiresInSeconds"] = (
+                        PENDING_TRANSACTION_TTL_SECONDS
+                    )
 
-        if confirmation_id is not None:
-            summary["transactionId"] = confirmation_id
-            summary["confirmed"] = True
+            if confirmation_id is not None:
+                summary["transactionId"] = confirmation_id
+                summary["confirmed"] = True
+            if confirmation_id is not None or not summary.get("dryRun", True):
+                _remember_transaction_session_cache(
+                    summary, prepared, arguments
+                )
+            if session_cache_used:
+                summary["sessionCacheUsed"] = True
+        except Exception as err:
+            if isinstance(err, (ToolInputError, ToolExecutionError)):
+                evict = False
+            elif isinstance(err, core.SafeEditError):
+                evict = False if is_preview else (
+                    _write_state_from_core_error(err) is not False
+                )
+            elif isinstance(err, ToolInternalError):
+                evict = err.write_attempted is not False
+            else:
+                evict = True
+            try:
+                if evict and tx_cache_keys is not None:
+                    _evict_session_cache_keys(tx_cache_keys)
+                if tx_cache_keys is not None:
+                    setattr(err, "_session_cache_keys", tx_cache_keys)
+            except Exception:
+                pass
+            raise
     else:
         raise ToolInputError(f"unknown tool: {name}")
 
@@ -1294,6 +1611,59 @@ def _compact_compatibility_stat_files(
         return None
     previews: List[Dict[str, Any]] = []
     used_bytes = 0
+    has_read = any(
+        isinstance(item, dict) and "readWindow" in item for item in items
+    )
+    if has_read:
+        for item in items:
+            if not isinstance(item, dict):
+                break
+            preview: Dict[str, Any] = {}
+            file_path = _bounded_compat_text(
+                item.get("file"), MAX_COMPAT_FILE_CHARS
+            )
+            if file_path is not None:
+                preview["file"] = file_path
+            sha256 = _bounded_compat_text(item.get("sha256"), 64)
+            if sha256 is not None:
+                preview["sha256"] = sha256
+            for key in ("encoding", "lineEnding"):
+                val = _bounded_compat_text(
+                    item.get(key), MAX_COMPAT_LABEL_CHARS
+                )
+                if val is not None:
+                    preview[key] = val
+            if isinstance(item.get("readWindow"), dict):
+                preview["readWindow"] = item["readWindow"]
+            if item.get("contentOmittedByBudget"):
+                preview["contentOmittedByBudget"] = True
+            if not preview:
+                break
+            separator = 1 if previews else 0
+            budget_left = MAX_COMPAT_READ_FILES_BYTES - used_bytes - separator
+            base_size = _json_size_with_limit(preview, budget_left)
+            if base_size is None:
+                break
+            if isinstance(item.get("content"), str):
+                cand = dict(preview)
+                cand["content"] = item["content"]
+                cand_size = _json_size_with_limit(cand, budget_left)
+                if cand_size is not None:
+                    used_bytes += cand_size + separator
+                    previews.append(cand)
+                    continue
+                preview["contentOmittedByBudget"] = True
+                base_size = _json_size_with_limit(preview, budget_left)
+                if base_size is None:
+                    break
+            used_bytes += base_size + separator
+            previews.append(preview)
+        return {
+            "files": previews,
+            "filesReturned": len(previews),
+            "filesTotal": len(items),
+            "filesTruncated": len(previews) < len(items),
+        }
     for item in items:
         if not isinstance(item, dict):
             break
@@ -1338,16 +1708,33 @@ def _compact_success_result(summary: Dict[str, Any]) -> Dict[str, Any]:
     command = summary.get("command")
     files = summary.get("files")
     if command == "stat-many" and isinstance(files, list):
-        return {
-            "ok": summary.get("ok"),
-            "files": [
-                _result_fields(
-                    item, ("file", "sha256", "editStrategy")
+        compact_files = []
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            if "readWindow" not in item:
+                compact_files.append(
+                    _result_fields(
+                        item, ("file", "sha256", "editStrategy")
+                    )
                 )
-                for item in files
-                if isinstance(item, dict)
-            ],
-        }
+                continue
+            entry = _result_fields(
+                item,
+                (
+                    "file",
+                    "sha256",
+                    "editStrategy",
+                    "encoding",
+                    "lineEnding",
+                    "lineCount",
+                    "content",
+                    "contentOmittedByBudget",
+                    "readWindow",
+                ),
+            )
+            compact_files.append(entry)
+        return {"ok": summary.get("ok"), "files": compact_files}
     if command != "transaction" or not isinstance(files, list):
         return summary
 
@@ -1364,6 +1751,7 @@ def _compact_success_result(summary: Dict[str, Any]) -> Dict[str, Any]:
             "transactionExpiresInSeconds",
             "confirmed",
             "diffBudget",
+            "sessionCacheUsed",
         ),
     )
     for key in (
@@ -1732,6 +2120,45 @@ FILE_ITEM_SCHEMA = {
                     "type": "string",
                     "pattern": "^[0-9a-fA-F]{64}$",
                 },
+                "read": {
+                    "type": "boolean",
+                    "description": (
+                        "Return a bounded text window and sha256 from the same "
+                        "file snapshot. Window fields require read: true."
+                    ),
+                },
+                "startLine": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": (
+                        "First line of inclusive range; requires endLine. "
+                        "Mutually exclusive with aroundPattern."
+                    ),
+                },
+                "endLine": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": (
+                        "Last line of inclusive range; requires startLine."
+                    ),
+                },
+                "aroundPattern": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": (
+                        "Literal single-line substring (not regex); window "
+                        "centers on its first match. Mutually exclusive with "
+                        "startLine/endLine."
+                    ),
+                },
+                "contextLines": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": (
+                        "Lines above/below aroundPattern match (default 40); "
+                        "requires aroundPattern."
+                    ),
+                },
             },
             "required": ["file"],
             "additionalProperties": False,
@@ -1848,8 +2275,9 @@ TRANSACTION_OPERATION_SCHEMA = {
 TRANSACTION_ITEM_SCHEMA = {
     "type": "object",
     "description": (
-        "Edit an existing file with operations and expectedSha256, or create "
-        "a new file with text, encoding, and lineEnding."
+        "Edit an existing file with operations and optional expectedSha256 "
+        "(omitted hash uses the session stat/write cache), or create a new "
+        "file with text, encoding, and lineEnding."
     ),
     "properties": {
         "file": {"type": "string", "minLength": 1},
@@ -1857,6 +2285,10 @@ TRANSACTION_ITEM_SCHEMA = {
         "expectedSha256": {
             "type": "string",
             "pattern": "^[0-9a-fA-F]{64}$",
+            "description": (
+                "Explicit guard. Omit to reuse the session hash cached by a "
+                "prior safe_edit_stat or successful write."
+            ),
         },
         "operations": {
             "type": "array",
@@ -1921,7 +2353,7 @@ TRANSACTION_ITEM_SCHEMA = {
             },
         },
         {
-            "required": ["operations", "expectedSha256"],
+            "required": ["operations"],
             "properties": {
                 "action": {"enum": ["edit", "batch"]}
             },
@@ -1971,7 +2403,10 @@ TOOLS = [
         "title": "Inspect files for safe editing",
         "description": (
             "Inspect one or more files in a single call. Returns encoding, "
-            "line endings, editStrategy, and SHA-256 guards for transactions."
+            "line endings, editStrategy, and SHA-256 guards for transactions. "
+            "Set read: true on object entries to also return a bounded content "
+            "window from the same snapshot plus readWindow metadata (raw EOL, "
+            "no line-number prefixes)."
         ),
         "inputSchema": {
             "type": "object",
@@ -2016,12 +2451,14 @@ TOOLS = [
         "title": "Apply a safe-edit transaction",
         "description": (
             "Apply raw structured text edits and controlled creates without "
-            "shell quoting or Base64. Existing files require current SHA-256 "
-            "guards from safe_edit_stat or a prior successful write. All files "
-            "are prevalidated; later write failures trigger conflict-safe "
-            "best-effort rollback and may require recovery. An admitted dryRun "
-            "returns a transactionId that can be confirmed without resending "
-            "the payload. Cancel an abandoned preview with cancelTransactionId."
+            "shell quoting or Base64. Edit items may omit expectedSha256 to use "
+            "the session hash cached by a prior safe_edit_stat or successful "
+            "write (explicit hash wins); uncached files fail with "
+            "hash_guard_required and must be statted first. Default direct "
+            "apply (dryRun false) fits single-file exact edits with "
+            "expected_count 1 and fresh hashes; use dryRun true for multi-file "
+            "batches, autoMatch/fuzzy, or multi-match regex, then confirm with "
+            "only transactionId. Cancel a preview with cancelTransactionId."
         ),
         "inputSchema": {
             "type": "object",
@@ -2250,7 +2687,15 @@ def handle_message(message: Any) -> Optional[Dict[str, Any]]:
                     "prepare error, keep the hashes and apply "
                     "retryStrategy.argumentsPatch only in a dryRun when every "
                     "edit has expected_count; otherwise re-read. Confirm a "
-                    "successful retry only with its transactionId."
+                    "successful retry only with its transactionId. "
+                    "Prefer safe_edit_stat with read:true (and optional window "
+                    "fields) over host Read plus stat when reading target code: "
+                    "one call returns the content window, sha256, and seeds the "
+                    "session hash cache. Files already statted or written by "
+                    "this server may omit expectedSha256 in safe_edit_transaction "
+                    "(explicit hash wins); hash_guard_required means stat first. "
+                    "Direct apply fits single-file exact expected_count:1 edits; "
+                    "use dryRun for multi-file batches, autoMatch, or fuzzy."
                 ),
             },
         )
@@ -2280,6 +2725,14 @@ def handle_message(message: Any) -> Optional[Dict[str, Any]]:
             try:
                 result = _tool_failure(error, name)
             except Exception as formatting_error:
+                try:
+                    _apply_serialization_cache_cleanup(
+                        _resolve_serialization_eviction_keys(
+                            name, arguments, error
+                        )
+                    )
+                except Exception:
+                    pass
                 result = _internal_tool_failure(
                     formatting_error,
                     name,
@@ -2293,6 +2746,14 @@ def handle_message(message: Any) -> Optional[Dict[str, Any]]:
             try:
                 result = _tool_result(summary, detail=detail)
             except Exception as error:
+                try:
+                    _apply_serialization_cache_cleanup(
+                        _resolve_serialization_eviction_keys(
+                            name, arguments, None, summary
+                        )
+                    )
+                except Exception:
+                    pass
                 result = _internal_tool_failure(
                     error,
                     name,

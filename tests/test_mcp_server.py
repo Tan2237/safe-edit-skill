@@ -3886,5 +3886,377 @@ class SafeEditMcpTests(unittest.TestCase):
         self.assertFalse(confirm["replanned"])
 
 
+class StatReadAndSessionCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="safe-edit-mcp-read-"))
+        implementation._SESSION_HASH_CACHE.clear()
+
+    def tearDown(self):
+        implementation._SESSION_HASH_CACHE.clear()
+        import shutil
+
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _cache_key(self, path, follow=False):
+        return implementation._session_cache_key(str(path), follow)
+
+    def test_stat_read_validation_and_compact_fields(self):
+        target = self.root / "v.txt"
+        target.write_bytes(b"alpha\nbeta\n")
+        bad_items = [
+            {"file": str(target), "startLine": 1, "endLine": 2},
+            {"file": str(target), "read": True, "startLine": 1},
+            {"file": str(target), "read": True, "startLine": 3, "endLine": 1},
+            {"file": str(target), "read": True, "startLine": 1, "endLine": 2, "aroundPattern": "a"},
+            {"file": str(target), "read": True, "contextLines": 2},
+            {"file": str(target), "read": True, "startLine": True, "endLine": 2},
+            {"file": str(target), "read": True, "startLine": 0, "endLine": 2},
+            {"file": str(target), "read": "yes"},
+            {"file": str(target), "read": True, "aroundPattern": "x\ny"},
+            {"file": str(target), "read": True, "contextLines": True, "aroundPattern": "a"},
+        ]
+        for item in bad_items:
+            response = _tool_call("safe_edit_stat", {"files": [item]})
+            self.assertTrue(response["result"].get("isError"), msg=repr(item))
+            self.assertEqual(
+                response["result"]["structuredContent"]["failureReason"],
+                "validation_error",
+            )
+
+        compact = _tool_call(
+            "safe_edit_stat",
+            {"files": [{"file": str(target), "read": True}], "detail": "compact"},
+        )["result"]["structuredContent"]["files"][0]
+        self.assertIn("content", compact)
+        self.assertIn("readWindow", compact)
+        self.assertIn("sha256", compact)
+        self.assertIn("encoding", compact)
+        self.assertIn("lineEnding", compact)
+        self.assertEqual(compact["content"], "alpha\nbeta\n")
+
+    def test_two_round_edit_with_session_cache_and_encodings(self):
+        gbk = self.root / "gbk.txt"
+        gbk_bytes = "你好\r\n目标行\r\n结尾\r\n".encode("gbk")
+        gbk.write_bytes(gbk_bytes)
+        bom = self.root / "bom.txt"
+        bom.write_bytes(b"\xef\xbb\xbfhello\r\nworld\r\n")
+
+        stat = _tool_call(
+            "safe_edit_stat",
+            {"files": [{"file": str(gbk), "read": True, "aroundPattern": "目标", "contextLines": 0}], "detail": "compact"},
+        )["result"]["structuredContent"]["files"][0]
+        self.assertEqual(stat["content"], "目标行\r\n")
+        self.assertEqual(stat["lineEnding"], "crlf")
+        self.assertEqual(
+            stat["sha256"], hashlib.sha256(gbk_bytes).hexdigest()
+        )
+
+        tx = _tool_call(
+            "safe_edit_transaction",
+            {
+                "files": [
+                    {
+                        "file": str(gbk),
+                        "operations": [{"op": "edit", "old": "目标行", "new": "已改行", "expected_count": 1}],
+                    }
+                ],
+                "detail": "compact",
+            },
+        )["result"]["structuredContent"]
+        self.assertTrue(tx["written"])
+        self.assertTrue(tx["sessionCacheUsed"])
+        self.assertEqual(gbk.read_bytes(), "你好\r\n已改行\r\n结尾\r\n".encode("gbk"))
+
+        # Second consecutive edit reuses refreshed cache hash without stat.
+        tx2 = _tool_call(
+            "safe_edit_transaction",
+            {
+                "files": [
+                    {
+                        "file": str(gbk),
+                        "operations": [{"op": "edit", "old": "结尾", "new": "末尾", "expected_count": 1}],
+                    }
+                ],
+                "detail": "compact",
+            },
+        )["result"]["structuredContent"]
+        self.assertTrue(tx2["sessionCacheUsed"])
+        self.assertEqual(gbk.read_bytes(), "你好\r\n已改行\r\n末尾\r\n".encode("gbk"))
+
+        # UTF-8 BOM roundtrip with explicit sha256 then cache.
+        bom_stat = _tool_call(
+            "safe_edit_stat", {"files": [{"file": str(bom), "read": True}]}
+        )["result"]["structuredContent"]["files"][0]
+        self.assertTrue(bom_stat["hasBom"])
+        tx3 = _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(bom), "operations": [{"op": "edit", "old": "world", "new": "earth", "expected_count": 1}]}]},
+        )["result"]["structuredContent"]
+        self.assertTrue(tx3["written"])
+        self.assertEqual(bom.read_bytes(), b"\xef\xbb\xbfhello\r\nearth\r\n")
+
+    def test_hash_guard_required_and_uncached_explicit_priority(self):
+        uncached = self.root / "uncached.txt"
+        uncached.write_text("abc\n", encoding="utf-8")
+        response = _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(uncached), "operations": [{"op": "edit", "old": "abc", "new": "xyz", "expected_count": 1}]}]},
+        )
+        payload = response["result"]["structuredContent"]
+        self.assertTrue(response["result"]["isError"])
+        self.assertEqual(payload["failureReason"], "hash_guard_required")
+        self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
+        self.assertTrue(payload["statRequired"])
+        self.assertFalse(payload["written"])
+        self.assertIn(str(uncached), payload["missingSha256Files"])
+        self.assertEqual(uncached.read_text(encoding="utf-8"), "abc\n")
+
+        # Stat then external modify: explicit stale hash wins over cache, cached fallback hash_mismatch keeps old cache.
+        cached_target = self.root / "stale.txt"
+        cached_target.write_text("old\n", encoding="utf-8")
+        old_sha = _tool_call("safe_edit_stat", {"files": [str(cached_target)]})["result"]["structuredContent"]["files"][0]["sha256"]
+        cached_target.write_text("external\n", encoding="utf-8")
+        key = self._cache_key(cached_target)
+
+        explicit = _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(cached_target), "expectedSha256": "f" * 64, "operations": [{"op": "edit", "old": "external", "new": "bad", "expected_count": 1}]}]},
+        )["result"]["structuredContent"]
+        self.assertEqual(explicit["error"]["type"], "hash_mismatch")
+        self.assertEqual(implementation._SESSION_HASH_CACHE[key]["sha256"], old_sha)
+
+        implicit = _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(cached_target), "operations": [{"op": "edit", "old": "external", "new": "bad", "expected_count": 1}]}]},
+        )["result"]["structuredContent"]
+        self.assertEqual(implicit["error"]["type"], "hash_mismatch")
+        self.assertIn("actualSha256", implicit)
+        self.assertEqual(implementation._SESSION_HASH_CACHE[key]["sha256"], old_sha)
+        self.assertEqual(cached_target.read_text(encoding="utf-8"), "external\n")
+
+        # Repeating implicit attempt still fails (cache not advanced to actualSha256).
+        again = _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(cached_target), "operations": [{"op": "edit", "old": "external", "new": "bad", "expected_count": 1}]}]},
+        )["result"]["structuredContent"]
+        self.assertEqual(again["error"]["type"], "hash_mismatch")
+
+    def test_cache_decision_table_rows(self):
+        target = self.root / "decision.txt"
+        target.write_text("hello\n", encoding="utf-8")
+        sha = _tool_call("safe_edit_stat", {"files": [str(target)]})["result"]["structuredContent"]["files"][0]["sha256"]
+        key = self._cache_key(target)
+
+        # Prepare-stage match failure keeps cache.
+        miss = _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(target), "operations": [{"op": "edit", "old": "missing-text", "new": "nope", "expected_count": 1}]}]},
+        )["result"]["structuredContent"]
+        self.assertFalse(miss.get("ok"))
+        self.assertEqual(implementation._SESSION_HASH_CACHE[key]["sha256"], sha)
+
+        # dryRun hash_mismatch keeps cache.
+        dry_mm = _tool_call(
+            "safe_edit_transaction",
+            {"dryRun": True, "files": [{"file": str(target), "expectedSha256": "0" * 64, "operations": [{"op": "edit", "old": "hello", "new": "hi", "expected_count": 1}]}]},
+        )["result"]["structuredContent"]
+        self.assertEqual(dry_mm["error"]["type"], "hash_mismatch")
+        self.assertEqual(implementation._SESSION_HASH_CACHE[key]["sha256"], sha)
+
+        # Simulated commit error with uncertain write state evicts cache.
+        marked = server.core.SafeEditError("partial write failure")
+        implementation.core._set_transaction_error_state(
+            marked, written=True, rolled_back=False, partial_write=True, rollback_conflict=False, rollback_errors=[]
+        )
+        with patch.object(implementation.core, "commit_prepared_transaction", side_effect=marked):
+            resp = _tool_call(
+                "safe_edit_transaction",
+                {"files": [{"file": str(target), "expectedSha256": sha, "operations": [{"op": "edit", "old": "hello", "new": "hi", "expected_count": 1}]}]},
+            )
+        self.assertTrue(resp["result"].get("isError"))
+        self.assertNotIn(key, implementation._SESSION_HASH_CACHE)
+
+        # Unmarked SafeEditError inside commit (write_state None) also evicts.
+        _tool_call("safe_edit_stat", {"files": [str(target)]})
+        self.assertIn(key, implementation._SESSION_HASH_CACHE)
+        with patch.object(implementation.core, "commit_prepared_transaction", side_effect=server.core.SafeEditError("lock failed")):
+            _tool_call(
+                "safe_edit_transaction",
+                {"files": [{"file": str(target), "expectedSha256": sha, "operations": [{"op": "edit", "old": "hello", "new": "hi", "expected_count": 1}]}]},
+            )
+        self.assertNotIn(key, implementation._SESSION_HASH_CACHE)
+
+        # hash_guard_required does not evict unrelated cache entries.
+        other = self.root / "other.txt"
+        other.write_text("other\n", encoding="utf-8")
+        _tool_call("safe_edit_stat", {"files": [str(other)]})
+        other_key = self._cache_key(other)
+        _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(self.root / 'never-seen.txt'), "operations": [{"op": "edit", "old": "a", "new": "b", "expected_count": 1}]}]},
+        )
+        self.assertIn(other_key, implementation._SESSION_HASH_CACHE)
+
+    def test_dry_run_token_independent_of_session_cache_and_create_populates(self):
+        target = self.root / "token.txt"
+        target.write_text("one\n", encoding="utf-8")
+        _tool_call("safe_edit_stat", {"files": [str(target)]})
+        preview = _tool_call(
+            "safe_edit_transaction",
+            {"dryRun": True, "detail": "compact", "files": [{"file": str(target), "operations": [{"op": "edit", "old": "one", "new": "two", "expected_count": 1}]}]},
+        )["result"]["structuredContent"]
+        self.assertIn("transactionId", preview)
+        implementation._SESSION_HASH_CACHE.clear()
+        confirmed = _tool_call(
+            "safe_edit_transaction", {"transactionId": preview["transactionId"]}
+        )["result"]["structuredContent"]
+        self.assertTrue(confirmed["confirmed"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "two\n")
+        # Confirmation also refreshed cache, so subsequent edit can omit hash.
+        followup = _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(target), "operations": [{"op": "edit", "old": "two", "new": "three", "expected_count": 1}]}]},
+        )["result"]["structuredContent"]
+        self.assertTrue(followup.get("written"), msg=str(followup))
+
+        created = self.root / "created.txt"
+        _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(created), "action": "create", "text": "x\n", "encoding": "utf-8", "lineEnding": "lf"}]},
+        )
+        edit_created = _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(created), "operations": [{"op": "edit", "old": "x", "new": "y", "expected_count": 1}]}]},
+        )["result"]["structuredContent"]
+        self.assertTrue(edit_created.get("written"), msg=str(edit_created))
+        self.assertEqual(created.read_text(encoding="utf-8"), "y\n")
+
+    def test_materializer_defensive_skips_preserve_validation_errors(self):
+        target = self.root / "m.txt"
+        target.write_text("abc\n", encoding="utf-8")
+        _tool_call("safe_edit_stat", {"files": [str(target)]})
+        op = [{"op": "edit", "old": "abc", "new": "def", "expected_count": 1}]
+        payloads = [
+            {"files": ["x"]},
+            {"files": [{"operations": op}]},
+            {"files": [{"file": None, "operations": op}]},
+            {"files": None},
+            {"files": [123]},
+            {"files": [{"file": str(target), "action": "bogus", "operations": op}]},
+            {"files": [{"file": str(target), "action": 123, "operations": op}]},
+            {"file": None, "operations": op},
+            {"files": [{"file": str(target), "operations": op, "followSymlink": "yes"}]},
+        ]
+        for body in payloads:
+            resp = _tool_call("safe_edit_transaction", body)
+            self.assertTrue(resp["result"].get("isError"), msg=repr(body))
+            content = resp["result"]["structuredContent"]
+            self.assertEqual(content["failureReason"], "validation_error", msg=repr(body))
+            self.assertNotIn("incidentId", content)
+
+    def test_serialization_failure_evicts_cache_and_blocks_double_append(self):
+        target = self.root / "append.txt"
+        target.write_bytes(b"a")
+        _tool_call("safe_edit_stat", {"files": [str(target)]})
+        key = self._cache_key(target)
+
+        real_tool_result = implementation._tool_result
+        failed_once = []
+
+        def flaky_tool_result(*args, **kwargs):
+            if not failed_once:
+                failed_once.append(True)
+                raise RuntimeError("simulated serialization failure")
+            return real_tool_result(*args, **kwargs)
+
+        append_body = {
+            "files": [{"file": str(target), "operations": [{"op": "append", "text": "x"}]}]
+        }
+        with patch.object(implementation, "_tool_result", side_effect=flaky_tool_result):
+            resp = server.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "safe_edit_transaction", "arguments": append_body}}
+            )
+        self.assertTrue(resp["result"].get("isError"))
+        self.assertEqual(resp["result"]["structuredContent"]["failureStage"], "result_serialization")
+        self.assertNotIn(key, implementation._SESSION_HASH_CACHE)
+
+        retry = _tool_call("safe_edit_transaction", append_body)
+        self.assertTrue(retry["result"].get("isError"))
+        self.assertEqual(retry["result"]["structuredContent"]["failureReason"], "hash_guard_required")
+        self.assertEqual(target.read_bytes(), b"a\nx")
+
+        # stat result_serialization failure also evicts cached entry.
+        _tool_call("safe_edit_stat", {"files": [str(target)]})
+        self.assertIn(key, implementation._SESSION_HASH_CACHE)
+        failed_once.clear()
+        with patch.object(implementation, "_tool_result", side_effect=flaky_tool_result):
+            sresp = server.handle_message(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "safe_edit_stat", "arguments": {"files": [str(target)]}}}
+            )
+        self.assertEqual(sresp["result"]["structuredContent"]["failureStage"], "result_serialization")
+        self.assertNotIn(key, implementation._SESSION_HASH_CACHE)
+
+    def test_token_confirm_error_serialization_evicts_via_attached_keys(self):
+        target = self.root / "tokerr.txt"
+        target.write_text("abc\n", encoding="utf-8")
+        _tool_call("safe_edit_stat", {"files": [str(target)]})
+        sha = _tool_call("safe_edit_stat", {"files": [str(target)]})["result"]["structuredContent"]["files"][0]["sha256"]
+        key = self._cache_key(target)
+        preview = _tool_call(
+            "safe_edit_transaction",
+            {"dryRun": True, "files": [{"file": str(target), "expectedSha256": sha, "operations": [{"op": "edit", "old": "abc", "new": "def", "expected_count": 1}]}]},
+        )["result"]["structuredContent"]
+        txid = preview["transactionId"]
+        self.assertIn(key, implementation._SESSION_HASH_CACHE)
+
+        with patch.object(implementation.core, "commit_prepared_transaction", side_effect=server.core.SafeEditError("commit boom")):
+            with patch.object(implementation, "_tool_failure", side_effect=RuntimeError("format boom")):
+                resp = server.handle_message(
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "safe_edit_transaction", "arguments": {"transactionId": txid}}}
+                )
+        self.assertTrue(resp["result"].get("isError"))
+        self.assertEqual(resp["result"]["structuredContent"]["failureStage"], "error_serialization")
+        self.assertNotIn(key, implementation._SESSION_HASH_CACHE)
+
+        # Unknown key fallback clears whole cache.
+        implementation._SESSION_HASH_CACHE["unrelated"] = {"sha256": "0" * 64}
+        keys = implementation._resolve_serialization_eviction_keys(
+            "safe_edit_transaction", {"transactionId": "tx_unknown"}, RuntimeError("plain")
+        )
+        self.assertIsNone(keys)
+        implementation._apply_serialization_cache_cleanup(keys)
+        self.assertEqual(len(implementation._SESSION_HASH_CACHE), 0)
+
+    def test_cache_lru_bound(self):
+        implementation._SESSION_HASH_CACHE.clear()
+        for index in range(implementation.MAX_SESSION_HASH_CACHE_ENTRIES + 50):
+            implementation._put_session_cache_entry(f"key-{index}", "a" * 64, {})
+        self.assertEqual(len(implementation._SESSION_HASH_CACHE), implementation.MAX_SESSION_HASH_CACHE_ENTRIES)
+        self.assertNotIn("key-0", implementation._SESSION_HASH_CACHE)
+        self.assertIn(f"key-{implementation.MAX_SESSION_HASH_CACHE_ENTRIES + 49}", implementation._SESSION_HASH_CACHE)
+
+    def test_large_cjk_compat_text_keeps_hashes_and_budgeted_content(self):
+        files = []
+        for index in range(2):
+            p = self.root / f"cjk{index}.txt"
+            p.write_bytes((("汉" * 150 + "\n") * 200).encode("utf-8"))
+            files.append({"file": str(p), "read": True, "startLine": 1, "endLine": 200})
+        response = server.handle_message(
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "safe_edit_stat", "arguments": {"files": files}}}
+        )["result"]
+        structured = response["structuredContent"]
+        self.assertTrue(structured["ok"])
+        self.assertEqual(len(structured["files"]), 2)
+        self.assertTrue(all(len(f["content"]) > 20000 for f in structured["files"]))
+        compat = json.loads(response["content"][0]["text"])
+        self.assertEqual(compat["filesTotal"], 2)
+        self.assertEqual(compat["filesReturned"], 2)
+        for entry in compat["files"]:
+            self.assertEqual(len(entry["sha256"]), 64)
+            self.assertIn("readWindow", entry)
+        self.assertTrue(any("content" in e for e in compat["files"]))
+        self.assertTrue(any(e.get("contentOmittedByBudget") for e in compat["files"]))
+
+
 if __name__ == "__main__":
     unittest.main()

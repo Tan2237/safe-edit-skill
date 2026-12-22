@@ -12984,5 +12984,351 @@ class StdioEncodingTests(unittest.TestCase):
         self.assertLessEqual(max(line), 0x7F)
         self.assertEqual(json.loads(line.decode("ascii"))["text"], payload["text"])
 
+class StatReadBudgetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "safe_edit_core_stat_read_tests", SCRIPT
+        )
+        cls.core = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = cls.core
+        spec.loader.exec_module(cls.core)
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="safe-edit-read-test-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write(self, name, data):
+        path = self.tmpdir / name
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        path.write_bytes(data)
+        return path
+
+    def _stat_read(self, items):
+        parser = self.core.build_parser()
+        args = parser.parse_args(["stat-many", "--json"])
+        payload = {"files": items}
+        return self.core.run_stat_many_payload(args, payload)["files"]
+
+    def test_line_regex_matches_line_count_convention(self):
+        cases = ["", "a\n", "a\n\n", "\n", "\r\n", "abc", "\r\r\n", "a\rb\nc\r\nd"]
+        for text in cases:
+            _, counts, _ = self.core.detect_line_ending(text)
+            expected = sum(counts.values()) + (
+                1 if text and not text.endswith(("\n", "\r")) else 0
+            )
+            lines = self.core._STAT_READ_LINE_RE.findall(text)
+            self.assertEqual(len(lines), expected, repr(text))
+
+    def test_full_read_same_snapshot_and_default_smoke(self):
+        text = "alpha\nbeta\ngamma\n"
+        path = self._write("smoke.txt", text.encode("utf-8"))
+        items = self._stat_read([{"file": str(path), "read": True}])
+        self.assertEqual(items[0]["content"], text)
+        self.assertEqual(
+            items[0]["sha256"], hashlib.sha256(text.encode("utf-8")).hexdigest()
+        )
+        window = items[0]["readWindow"]
+        self.assertEqual(window["startLine"], 1)
+        self.assertEqual(window["endLine"], 3)
+        self.assertEqual(window["requestedEndLine"], 3)
+        self.assertEqual(window["totalLines"], 3)
+        self.assertFalse(window["hasTruncatedLines"])
+        self.assertNotIn("contentOmittedByBudget", items[0])
+        self.assertNotIn("_readDraft", items[0])
+
+        plain = self._stat_read([str(path)])[0]
+        self.assertNotIn("content", plain)
+        self.assertNotIn("readWindow", plain)
+
+    def test_crlf_line_truncation_boundaries(self):
+        for body_len, expected_trunc in ((1999, False), (2000, False), (2001, True)):
+            path = self._write(
+                f"b{body_len}.txt", ("x" * body_len + "\r\n").encode("utf-8")
+            )
+            item = self._stat_read([{"file": str(path), "read": True}])[0]
+            content = item["content"]
+            self.assertTrue(content.endswith("\r\n"))
+            self.assertNotIn("\r", content[:-2])
+            self.assertEqual(len(content[:-2]), min(body_len, 2000))
+            self.assertEqual(item["readWindow"]["hasTruncatedLines"], expected_trunc)
+
+        combined = self._write(
+            "crlf3.txt",
+            ("x" * 1999 + "\r\n" + "y" * 2000 + "\r\n" + "z" * 2001 + "\r\n").encode("utf-8"),
+        )
+        item = self._stat_read([{"file": str(combined), "read": True}])[0]
+        self.assertEqual(len(item["content"].split("\r\n")) - 1, 3)
+        self.assertNotIn("\r", item["content"].replace("\r\n", ""))
+
+    def test_range_and_around_pattern_windows(self):
+        path = self._write(
+            "range.txt",
+            "".join(f"line{i}\n" for i in range(10)),
+        )
+        item = self._stat_read(
+            [{"file": str(path), "read": True, "startLine": 3, "endLine": 5}]
+        )[0]
+        self.assertEqual(item["content"], "line2\nline3\nline4\n")
+        self.assertEqual(item["readWindow"]["endLine"], 5)
+        self.assertNotIn("nextStartLine", item["readWindow"])
+
+        partial = self._stat_read(
+            [{"file": str(path), "read": True, "startLine": 2, "endLine": 50}]
+        )[0]
+        self.assertEqual(partial["readWindow"]["startLine"], 2)
+        self.assertEqual(partial["readWindow"]["requestedEndLine"], 10)
+        self.assertEqual(partial["readWindow"]["endLine"], 10)
+        self.assertEqual(partial["content"].count("\n"), 9)
+
+        literal_path = self._write(
+            "lit.txt", "axb(\nkeep1\nkeep2\na.b( target\nafter1\n"
+        )
+        lit = self._stat_read(
+            [
+                {
+                    "file": str(literal_path),
+                    "read": True,
+                    "aroundPattern": "a.b(",
+                    "contextLines": 1,
+                }
+            ]
+        )[0]
+        self.assertEqual(lit["readWindow"]["matchLine"], 4)
+        self.assertEqual(lit["readWindow"]["matchCount"], 1)
+        self.assertEqual(lit["readWindow"]["startLine"], 3)
+        self.assertEqual(lit["readWindow"]["endLine"], 5)
+        self.assertIn("a.b( target", lit["content"])
+
+        miss = self._stat_read(
+            [
+                {
+                    "file": str(literal_path),
+                    "read": True,
+                    "aroundPattern": "no-such-substring",
+                }
+            ]
+        )[0]
+        self.assertEqual(miss["content"], "")
+        self.assertTrue(miss["readWindow"]["patternNotFound"])
+        self.assertEqual(miss["readWindow"]["matchCount"], 0)
+        self.assertNotIn("matchLine", miss["readWindow"])
+        self.assertEqual(miss["readWindow"]["startLine"], 1)
+        self.assertEqual(miss["readWindow"]["requestedEndLine"], 0)
+
+    def test_empty_and_nul_window_semantics(self):
+        empty = self._write("empty.txt", b"")
+        item = self._stat_read([{"file": str(empty), "read": True}])[0]
+        self.assertEqual(item["content"], "")
+        self.assertEqual(item["readWindow"]["startLine"], 1)
+        self.assertEqual(item["readWindow"]["requestedEndLine"], 0)
+        self.assertNotIn("endLine", item["readWindow"])
+        self.assertNotIn("contentOmittedByBudget", item)
+
+        three = self._write("three.txt", "a\nb\nc\n")
+        beyond = self._stat_read(
+            [{"file": str(three), "read": True, "startLine": 10, "endLine": 20}]
+        )[0]
+        self.assertEqual(beyond["content"], "")
+        self.assertEqual(beyond["readWindow"]["startLine"], 10)
+        self.assertEqual(beyond["readWindow"]["requestedEndLine"], 9)
+
+        nul_file = self._write("has-nul-byte.txt", b"ok line\nbad\x00line\nlast\n")
+        nul_raw = nul_file.read_bytes()
+        nul_c2 = self._stat_read(
+            [{"file": str(nul_file), "read": True, "startLine": 2, "endLine": 2}]
+        )[0]
+        self.assertNotIn("content", nul_c2)
+        self.assertEqual(nul_c2["readWindow"]["omittedReason"], "nul-bytes")
+        self.assertEqual(nul_c2["readWindow"]["requestedEndLine"], 2)
+        self.assertNotIn("contentOmittedByBudget", nul_c2)
+        self.assertEqual(nul_c2["sha256"], hashlib.sha256(nul_raw).hexdigest())
+
+        nul_b1 = self._stat_read(
+            [{"file": str(nul_file), "read": True, "startLine": 50, "endLine": 60}]
+        )[0]
+        self.assertEqual(nul_b1["content"], "")
+        self.assertNotIn("omittedReason", nul_b1["readWindow"])
+
+        nul_b2 = self._stat_read(
+            [
+                {
+                    "file": str(nul_file),
+                    "read": True,
+                    "aroundPattern": "absent-token",
+                }
+            ]
+        )[0]
+        self.assertEqual(nul_b2["content"], "")
+        self.assertTrue(nul_b2["readWindow"]["patternNotFound"])
+        self.assertNotIn("omittedReason", nul_b2["readWindow"])
+
+        outside_window = self._stat_read(
+            [{"file": str(nul_file), "read": True, "startLine": 1, "endLine": 1}]
+        )[0]
+        self.assertEqual(outside_window["content"], "ok line\n")
+
+    def test_per_file_limit_flags_and_continuation(self):
+        path = self._write(
+            "many.txt", "".join(f"row{i:04d}\n" for i in range(300))
+        )
+        default_read = self._stat_read([{"file": str(path), "read": True}])[0]
+        self.assertEqual(default_read["readWindow"]["endLine"], 250)
+        self.assertTrue(default_read["readWindow"]["truncatedByLimit"])
+        self.assertEqual(default_read["readWindow"]["nextStartLine"], 251)
+
+        ranged = self._stat_read(
+            [{"file": str(path), "read": True, "startLine": 1, "endLine": 300}]
+        )[0]
+        self.assertEqual(ranged["readWindow"]["endLine"], 300)
+        self.assertNotIn("nextStartLine", ranged["readWindow"])
+
+    def test_water_fill_and_budget_allocator_invariants(self):
+        core = self.core
+        self.assertEqual(core._water_fill([10, 20], 30), [10, 20])
+        fair_zero = core._allocate_stat_read_budget(
+            [2047] * 24 + [5000] * 25, ["normal"] * 49
+        )
+        self.assertEqual(fair_zero[:24], [2047] * 24)
+        self.assertEqual(fair_zero[24:48], [1] * 24)
+        self.assertEqual(fair_zero[48:], [0])
+        self.assertEqual(sum(fair_zero), 49152)
+
+        empty_first = core._allocate_stat_read_budget(
+            [0] * 24 + [5000] * 2, ["empty"] * 24 + ["normal"] * 2
+        )
+        self.assertEqual(empty_first[:24], [0] * 24)
+        self.assertGreater(empty_first[24], 0)
+
+        recycled = core._allocate_stat_read_budget(
+            [1000] * 24 + [20000], ["normal"] * 25
+        )
+        self.assertEqual(recycled[:24], [1000] * 24)
+        self.assertGreater(recycled[24], 2048)
+
+        import random
+
+        rng = random.Random(2026)
+        for _ in range(200):
+            n = rng.randint(0, 70)
+            demands = [rng.randint(0, 30000) for _ in range(n)]
+            kinds = [
+                rng.choice(["normal", "empty", "nul"]) for _ in range(n)
+            ]
+            alloc = core._allocate_stat_read_budget(demands, kinds)
+            expected_sum = min(
+                core.STAT_READ_TOTAL_MAX_CHARS,
+                sum(
+                    demands[i]
+                    for i in range(n)
+                    if kinds[i] == "normal" and demands[i] > 0
+                ),
+            )
+            self.assertEqual(sum(alloc), expected_sum)
+            for i in range(n):
+                self.assertGreaterEqual(alloc[i], 0)
+                self.assertLessEqual(alloc[i], demands[i])
+
+    def test_multi_file_water_filling_and_c1_end_to_end(self):
+        items = []
+        expected_full = []
+        for i in range(2):
+            p = self._write(f"big{i}.txt", ("x" * 99 + "\n") * 330)
+            items.append({"file": str(p), "read": True, "startLine": 1, "endLine": 330})
+        for i in range(2):
+            text = f"small-{i}-full"
+            p = self._write(f"small{i}.txt", text)
+            items.append({"file": str(p), "read": True})
+            expected_full.append(text)
+        out = self._stat_read(items)
+        self.assertEqual(out[2]["content"], expected_full[0])
+        self.assertEqual(out[3]["content"], expected_full[1])
+        self.assertTrue(out[0]["readWindow"].get("truncatedByBudget"))
+        self.assertTrue(out[1]["readWindow"].get("truncatedByBudget"))
+        for big in (out[0], out[1]):
+            self.assertTrue(big["content"].endswith("\n"))
+            self.assertEqual(big["readWindow"]["nextStartLine"], big["readWindow"]["endLine"] + 1)
+
+        c1_items = []
+        for i in range(24):
+            p = self._write(
+                f"c1a{i}.txt", ("a" * 2000 + "\n" + "b" * 45 + "\n").encode("utf-8")
+            )
+            c1_items.append({"file": str(p), "read": True})
+        for i in range(24, 49):
+            p = self._write(f"c1b{i}.txt", ("c" * 99 + "\n") * 50)
+            c1_items.append({"file": str(p), "read": True})
+        c1_out = self._stat_read(c1_items)
+        for i in range(24):
+            self.assertEqual(len(c1_out[i]["content"]), 2047)
+            self.assertEqual(c1_out[i]["readWindow"]["endLine"], 2)
+            self.assertEqual(c1_out[i]["readWindow"]["requestedEndLine"], 2)
+            self.assertFalse(c1_out[i]["readWindow"]["hasTruncatedLines"])
+        for i in range(24, 49):
+            item = c1_out[i]
+            self.assertNotIn("content", item)
+            self.assertTrue(item["contentOmittedByBudget"])
+            self.assertTrue(item["readWindow"]["truncatedByBudget"])
+            self.assertEqual(item["readWindow"]["startLine"], 1)
+            self.assertEqual(item["readWindow"]["requestedEndLine"], 50)
+            self.assertNotIn("endLine", item["readWindow"])
+            self.assertNotIn("nextStartLine", item["readWindow"])
+            self.assertEqual(len(item["sha256"]), 64)
+
+    def test_invalid_read_options_and_cli_and_prepare_markers(self):
+        path = self._write("val.txt", "one\ntwo\n")
+        invalid_items = [
+            {"file": str(path), "startLine": 1, "endLine": 2},
+            {"file": str(path), "read": True, "startLine": 1},
+            {"file": str(path), "read": True, "startLine": 3, "endLine": 2},
+            {"file": str(path), "read": True, "startLine": 1, "endLine": 2, "aroundPattern": "one"},
+            {"file": str(path), "read": True, "contextLines": 3},
+            {"file": str(path), "read": "yes"},
+            {"file": str(path), "read": True, "startLine": True, "endLine": 2},
+            {"file": str(path), "read": True, "contextLines": -1, "aroundPattern": "one"},
+            {"file": str(path), "read": True, "aroundPattern": "a\nb"},
+        ]
+        for item in invalid_items:
+            with self.assertRaises(self.core.SafeEditError, msg=repr(item)):
+                self._stat_read([item])
+
+        request = json.dumps({"files": [{"file": str(path), "read": True}]})
+        completed = subprocess.run(
+            [sys.executable, str(SCRIPT), "stat-many", "--request-stdin", "--json"],
+            input=request,
+            text=True,
+            capture_output=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        parsed = json.loads(completed.stdout)
+        self.assertEqual(parsed["files"][0]["content"], "one\ntwo\n")
+        self.assertNotIn("_readDraft", parsed["files"][0])
+
+        parser = self.core.build_parser()
+        args = parser.parse_args(["transaction", "--json"])
+        args.dry_run = False
+        with self.assertRaises(self.core.SafeEditError) as ctx:
+            self.core.run_transaction_payload(
+                args,
+                {
+                    "files": [
+                        {
+                            "file": str(path),
+                            "expectedSha256": "0" * 64,
+                            "operations": [{"op": "edit", "old": "one", "new": "uno"}],
+                        }
+                    ]
+                },
+            )
+        self.assertFalse(getattr(ctx.exception, "_transaction_written"))
+        self.assertFalse(getattr(ctx.exception, "_transaction_partial_write"))
+
+
 if __name__ == "__main__":
     unittest.main()

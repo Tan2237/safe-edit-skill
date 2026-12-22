@@ -46,12 +46,17 @@ Read these only when their trigger applies; they are part of the protocol:
 
 ## Batching and Confirmation Rules
 
-1. Call `safe_edit_stat` once with all related existing files; cache each
-   `sha256` and `editStrategy`.
-2. After a confirmed successful write, reuse the returned `sha256`. Re-run stat
-   only after file recreation without a returned hash, a failed write phase that
-   may have changed state, or an uncertain outcome.
-3. For a risky change, send one `dryRun`; confirm an admitted preview with only
+1. Call `safe_edit_stat` once with all related existing files; use object items
+   with `read: true` (optional `startLine`/`endLine` or `aroundPattern` with
+   `contextLines`) to also read snippets in that same call. Cache `sha256` and
+   `editStrategy`.
+2. After a confirmed successful write, reuse the returned `sha256` (the server
+   session cache also refreshes it). Re-run stat only after file recreation
+   without a returned hash, an uncertain or failed write phase, or eviction.
+3. Direct apply (`dryRun: false`) is the default only for single-file exact
+   `edit` with `expected_count: 1`, fresh hash, and no `autoMatch`/`fuzzy`. For a
+   risky change (3+ files, `autoMatch`/`fuzzy`, multi-match regex, or uncertain
+   line edits), send one `dryRun`; confirm an admitted preview with only
    `{"transactionId":"..."}`. Cancel an abandoned preview with only
    `{"cancelTransactionId":"..."}`. Never resend the payload.
 4. Do not run the same dry-run or preview twice. If its token expired or was
@@ -71,10 +76,14 @@ of `editStrategy`. The strategy selects a fallback only when MCP is unavailable.
 
 1. Call `safe_edit_preflight` once only when runtime or target-directory
    capability is uncertain.
-2. Call `safe_edit_stat` once for the related file set.
-3. Call `safe_edit_transaction` with raw `old`, `new`, `text`, and `operations`
-   values plus the returned SHA-256 guards. Do not JSON-stringify, Base64-encode,
-   or create payload files for structured calls.
+2. To read code before editing, call `safe_edit_stat` with `read: true` instead
+   of host Read plus stat: it returns `content` and `sha256` from one snapshot
+   and populates the server session hash cache (host Read does not).
+3. Call `safe_edit_transaction` with raw `old`, `new`, `text`, and `operations`.
+   Pass `expectedSha256` explicitly or omit it for files statted/written by this
+   server (explicit hash wins; session cache fills omitted hashes; uncached
+   files fail with `hash_guard_required` and must be statted first). Do not
+   JSON-stringify, Base64-encode, or create payload files for structured calls.
 4. Use `detail: "compact"` for routine stat and transaction calls. It preserves
    editing guards, preview diffs, and abnormal write states; errors remain full.
    Token-only confirmation remembers the preview's detail setting. Use
@@ -121,6 +130,11 @@ After creation, reuse the returned `sha256` for later edits.
 
 ## Matching and Validation
 
+- `content` from `stat` `read: true` keeps raw EOL without line-number prefixes:
+  untruncated lines or fragments not crossing a cut can be copied as `old`.
+  With `hasTruncatedLines: true`, never use a truncated line or text crossing
+  the cut as `old`; use `nextStartLine` or `startLine`/`endLine` for omitted
+  windows (`contentOmittedByBudget`, `patternNotFound`, `truncatedByLimit`).
 - Transactions try exact matching first, then only logical LF/CRLF/CR differences
   in multiline targets or contexts. Count mismatches never trigger broader
   matching. Use `autoMatch` only for indentation or prose line-wrap drift, with
