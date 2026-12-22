@@ -94,8 +94,9 @@ within a 240 KiB budget and marks preview-level budget omissions.
 ## Session hash cache
 
 The long-lived stdio MCP server keeps an in-memory bounded `OrderedDict` (max
-1024 entries, oldest evicted) mapping canonical resolved path keys
-(`normcase` of the resolved target path) to the latest trusted `sha256`:
+1024 entries, oldest evicted) mapping normalized absolute path keys
+(`normcase` of `abspath`, or `realpath` when `followSymlink: true`) to the
+latest trusted `sha256`:
 
 - Populated by every successful `safe_edit_stat` (with or without `read`, in
   either `detail` mode) and refreshed after every successful non-dry-run

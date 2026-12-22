@@ -13280,6 +13280,169 @@ class StatReadBudgetTests(unittest.TestCase):
             self.assertNotIn("nextStartLine", item["readWindow"])
             self.assertEqual(len(item["sha256"]), 64)
 
+    def _reference_stat_read_draft(self, text, read_spec, line_count):
+        lines = self.core._STAT_READ_LINE_RE.findall(text)
+        pattern = read_spec.get("aroundPattern")
+        match_line = None
+        match_count = None
+        if pattern is not None:
+            matches = [
+                index + 1
+                for index, line in enumerate(lines)
+                if pattern in self.core._split_line_eol(line)[0]
+            ]
+            match_count = len(matches)
+            if match_count == 0:
+                return {
+                    "kind": "empty",
+                    "start": 1,
+                    "reqEnd": 0,
+                    "totalLines": line_count,
+                    "patternNotFound": True,
+                    "matchCount": 0,
+                    "cappedLines": [],
+                    "cappedTruncated": [],
+                    "windowLinesTotal": 0,
+                    "limitTruncated": False,
+                    "demand": 0,
+                }
+            match_line = matches[0]
+            context_lines = read_spec.get("contextLines", 40)
+            start = max(1, match_line - context_lines)
+            end = min(match_line + context_lines, line_count)
+        elif read_spec.get("explicitRange"):
+            start = read_spec["startLine"]
+            end = min(read_spec["endLine"], line_count)
+        else:
+            start = 1
+            end = line_count
+        if line_count == 0 or start > line_count:
+            return {
+                "kind": "empty",
+                "start": start,
+                "reqEnd": start - 1,
+                "totalLines": line_count,
+                "patternNotFound": False,
+                "matchLine": match_line,
+                "matchCount": match_count,
+                "cappedLines": [],
+                "cappedTruncated": [],
+                "windowLinesTotal": 0,
+                "limitTruncated": False,
+                "demand": 0,
+            }
+        window_raw = lines[start - 1:end]
+        base = {
+            "start": start,
+            "reqEnd": end,
+            "totalLines": line_count,
+            "patternNotFound": False,
+            "matchLine": match_line,
+            "matchCount": match_count,
+        }
+        if "\x00" in "".join(window_raw):
+            return {
+                **base,
+                "kind": "nul",
+                "cappedLines": [],
+                "cappedTruncated": [],
+                "windowLinesTotal": 0,
+                "limitTruncated": False,
+                "demand": 0,
+            }
+        window_out = []
+        window_trunc = []
+        for line in window_raw:
+            body, eol = self.core._split_line_eol(line)
+            was_truncated = len(body) > self.core.STAT_READ_LINE_MAX_CHARS
+            window_out.append(
+                body[: self.core.STAT_READ_LINE_MAX_CHARS] + eol
+                if was_truncated
+                else line
+            )
+            window_trunc.append(was_truncated)
+        if read_spec.get("explicitRange"):
+            max_lines = self.core.STAT_READ_RANGE_MAX_LINES
+            max_chars = self.core.STAT_READ_RANGE_MAX_CHARS
+        else:
+            max_lines = self.core.STAT_READ_DEFAULT_MAX_LINES
+            max_chars = self.core.STAT_READ_DEFAULT_MAX_CHARS
+        capped_lines = []
+        capped_trunc = []
+        used_chars = 0
+        for line_out, was_trunc in zip(window_out, window_trunc):
+            if (
+                len(capped_lines) >= max_lines
+                or used_chars + len(line_out) > max_chars
+            ):
+                break
+            capped_lines.append(line_out)
+            capped_trunc.append(was_trunc)
+            used_chars += len(line_out)
+        return {
+            **base,
+            "kind": "normal",
+            "cappedLines": capped_lines,
+            "cappedTruncated": capped_trunc,
+            "windowLinesTotal": len(window_out),
+            "limitTruncated": len(capped_lines) < len(window_out),
+            "demand": used_chars,
+        }
+
+    def test_fast_stat_read_matches_reference_draft(self):
+        texts = [
+            "",
+            "\n",
+            "a\rb\nc\r\nd",
+            "a\u2028b\nc\n",
+            "x\vy\r\nz",
+            "a" * 2100 + "\r\n" + "b" * 2000 + "\n" + "c" * 2001,
+            "a\nb\x00c\nd\n",
+            "row\n" * 600,
+            "same a a\nb\na a a\n",
+        ]
+        specs = [
+            {"read": True},
+            {"read": True, "startLine": 2, "endLine": 4},
+            {"read": True, "startLine": 590, "endLine": 700},
+            {"read": True, "startLine": 1, "endLine": 100000},
+            {"read": True, "aroundPattern": "a", "contextLines": 0},
+            {"read": True, "aroundPattern": "a", "contextLines": 2},
+            {"read": True, "aroundPattern": "a", "contextLines": 1500},
+            {"read": True, "aroundPattern": "b\x00c", "contextLines": 1},
+            {"read": True, "aroundPattern": "row", "contextLines": 3},
+            {"read": True, "aroundPattern": "absent-token"},
+        ]
+        for text in texts:
+            newline_style, counts, mixed = self.core.detect_line_ending(text)
+            line_count = sum(counts.values()) + (
+                1 if text and not text.endswith(("\n", "\r")) else 0
+            )
+            for options in specs:
+                read_spec = self.core._normalize_stat_read_options(options, "test")
+                expected = self._reference_stat_read_draft(
+                    text, read_spec, line_count
+                )
+                self.assertEqual(
+                    expected,
+                    self.core._stat_read_window_draft(
+                        text, read_spec, line_count, newline_style, mixed
+                    ),
+                    msg=(repr(text[:40]), options),
+                )
+
+    def test_stat_read_split_helpers_match_exotic_line_breaks(self):
+        for text in (
+            "a\u2028b\nc\n",
+            "a\x0bb\r\nc",
+            "a\x0cb\x1cc\x85d",
+            "a\r\n\rb\n\n",
+        ):
+            self.assertEqual(
+                self.core._stat_read_split_lines(text),
+                self.core._STAT_READ_LINE_RE.findall(text),
+            )
+
     def test_invalid_read_options_and_cli_and_prepare_markers(self):
         path = self._write("val.txt", "one\ntwo\n")
         invalid_items = [

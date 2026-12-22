@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -4256,6 +4257,89 @@ class StatReadAndSessionCacheTests(unittest.TestCase):
             self.assertIn("readWindow", entry)
         self.assertTrue(any("content" in e for e in compat["files"]))
         self.assertTrue(any(e.get("contentOmittedByBudget") for e in compat["files"]))
+
+
+    def test_validation_errors_precede_session_hash_lookup(self):
+        missing = self.root / "uncached-invalid.txt"
+        missing.write_text("abc\n", encoding="utf-8")
+        operation = [
+            {"op": "edit", "old": "abc", "new": "x", "expected_count": 1}
+        ]
+        payloads = [
+            {
+                "files": [
+                    {
+                        "file": str(missing),
+                        "lineEnding": "bogus",
+                        "operations": operation,
+                    }
+                ]
+            },
+            {
+                "bogus": 1,
+                "files": [{"file": str(missing), "operations": operation}],
+            },
+            {
+                "cancelTransactionId": "tx_unknown",
+                "files": [{"file": str(missing), "operations": operation}],
+            },
+        ]
+        for body in payloads:
+            response = _tool_call("safe_edit_transaction", body)
+            self.assertTrue(response["result"].get("isError"), msg=repr(body))
+            content = response["result"]["structuredContent"]
+            self.assertEqual(
+                content["failureReason"], "validation_error", msg=repr(body)
+            )
+            self.assertNotEqual(content.get("statRequired"), True)
+
+    def test_session_cache_key_uses_cheap_canonical_paths(self):
+        target = self.root / "keyed.txt"
+        target.write_text("value\n", encoding="utf-8")
+        dotted = os.path.join(str(target.parent), ".", target.name)
+        self.assertEqual(
+            implementation._session_cache_key(dotted),
+            os.path.normcase(os.path.abspath(str(target))),
+        )
+        missing = self.root / "missing" / "never.txt"
+        self.assertEqual(
+            implementation._session_cache_key(str(missing)),
+            os.path.normcase(os.path.abspath(str(missing))),
+        )
+        try:
+            os.symlink(target, self.root / "keyed-link.txt")
+        except (OSError, NotImplementedError):
+            return
+        link = self.root / "keyed-link.txt"
+        self.assertEqual(
+            implementation._session_cache_key(str(link), True),
+            implementation._session_cache_key(str(target)),
+        )
+        _tool_call(
+            "safe_edit_stat",
+            {"files": [{"file": str(link), "followSymlink": True}]},
+        )
+        edited = _tool_call(
+            "safe_edit_transaction",
+            {
+                "files": [
+                    {
+                        "file": str(link),
+                        "followSymlink": True,
+                        "operations": [
+                            {
+                                "op": "edit",
+                                "old": "value",
+                                "new": "changed",
+                                "expected_count": 1,
+                            }
+                        ],
+                    }
+                ]
+            },
+        )["result"]["structuredContent"]
+        self.assertTrue(edited.get("sessionCacheUsed"), msg=str(edited))
+        self.assertTrue(edited.get("written"), msg=str(edited))
 
 
 if __name__ == "__main__":

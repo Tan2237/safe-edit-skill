@@ -505,7 +505,9 @@ def _validate_transaction_operation(
             )
 
 
-def _validate_transaction_file(item: Any, index: int) -> int:
+def _validate_transaction_file(
+    item: Any, index: int, require_expected_sha256: bool = True
+) -> int:
     label = f"files[{index}]"
     if not isinstance(item, dict):
         raise ToolInputError(f"{label} must be an object")
@@ -604,7 +606,10 @@ def _validate_transaction_file(item: Any, index: int) -> int:
     for operation_index, operation in enumerate(operations):
         _validate_transaction_operation(operation, label, operation_index)
     _validate_sha256(
-        item, "expectedSha256", label, required=True
+        item,
+        "expectedSha256",
+        label,
+        required=require_expected_sha256,
     )
     return len(operations)
 
@@ -642,7 +647,10 @@ def _normalize_transaction_arguments(
     return normalized
 
 
-def _validate_transaction_arguments(arguments: Dict[str, Any]) -> None:
+def _validate_transaction_arguments(
+    arguments: Dict[str, Any],
+    require_expected_sha256: bool = True,
+) -> None:
     _reject_unknown_keys(
         arguments, _TRANSACTION_ARGUMENT_KEYS, "arguments"
     )
@@ -693,7 +701,9 @@ def _validate_transaction_arguments(arguments: Dict[str, Any]) -> None:
     files = _require_files(arguments)
     operation_count = 0
     for index, item in enumerate(files):
-        operation_count += _validate_transaction_file(item, index)
+        operation_count += _validate_transaction_file(
+            item, index, require_expected_sha256
+        )
         if operation_count > MAX_TOTAL_OPERATIONS:
             raise ToolInputError(
                 "files must contain at most "
@@ -957,13 +967,12 @@ def _consume_pending_transaction(transaction_id: str) -> Dict[str, Any]:
 
 def _session_cache_key(file_value: str, follow_symlink: bool = False) -> str:
     abs_path = os.path.abspath(file_value)
-    try:
-        target = core.resolve_target_path(
-            abs_path, follow_symlink
-        ).resolve(strict=False)
-        return os.path.normcase(str(target))
-    except Exception:
-        return os.path.normcase(abs_path)
+    if follow_symlink:
+        try:
+            abs_path = os.path.realpath(abs_path)
+        except OSError:
+            pass
+    return os.path.normcase(abs_path)
 
 
 def _put_session_cache_entry(
@@ -1317,6 +1326,9 @@ def execute_tool(name: str, raw_arguments: Any) -> Dict[str, Any]:
         _remember_stat_session_cache(summary)
     elif name == "safe_edit_transaction":
         arguments = _normalize_transaction_arguments(arguments)
+        _validate_transaction_arguments(
+            arguments, require_expected_sha256=False
+        )
         arguments, session_cache_used = _materialize_transaction_hashes(
             arguments
         )

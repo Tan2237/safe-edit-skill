@@ -1032,6 +1032,111 @@ def add_mcp_cases(results: List[Dict[str, Any]], temp_dir: Path, args: Any) -> N
             )
         )
 
+        read_text = "".join(
+            f"line {index:04d} read window benchmark payload\n"
+            for index in range(2048)
+        )
+        read_fixture = temp_dir / "mcp-read.txt"
+        read_fixture.write_text(read_text, encoding="utf-8")
+        read_input_bytes = len(read_text.encode("utf-8"))
+
+        def read_request(options: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "files": [{"file": str(read_fixture), "read": True, **options}],
+                "detail": "compact",
+            }
+
+        def validate_read_default(value: tuple) -> None:
+            item = value[0]["files"][0]
+            if item.get("content", "").count("\n") != 250:
+                raise AssertionError(item)
+
+        def validate_read_range(value: tuple) -> None:
+            item = value[0]["files"][0]
+            if item.get("content", "").count("\n") != 11:
+                raise AssertionError(item)
+
+        def validate_read_pattern(value: tuple) -> None:
+            item = value[0]["files"][0]
+            if "line 2040" not in item.get("content", ""):
+                raise AssertionError(item)
+
+        read_cases = (
+            ("mcp.stat-read-window-default", {}, validate_read_default),
+            (
+                "mcp.stat-read-window-range",
+                {"startLine": 10, "endLine": 20},
+                validate_read_range,
+            ),
+            (
+                "mcp.stat-read-window-pattern",
+                {"aroundPattern": "line 2040", "contextLines": 5},
+                validate_read_pattern,
+            ),
+        )
+        for case_name, options, validator in read_cases:
+            results.append(
+                measure(
+                    case_name,
+                    lambda options=options: session.call(
+                        "safe_edit_stat", read_request(options)
+                    ),
+                    input_bytes=read_input_bytes,
+                    iterations=args.iterations,
+                    warmups=args.warmups,
+                    validate=validator,
+                    trace_memory=False,
+                    output_size=lambda value: value[1],
+                )
+            )
+
+        cached_state: Dict[str, str] = {}
+        cached_request = {
+            "dryRun": True,
+            "files": [
+                {
+                    "file": str(fixture),
+                    "operations": [{"op": "append", "text": "cached" + newline}],
+                }
+            ],
+        }
+
+        def setup_cached_dry_run() -> None:
+            token = cached_state.pop("pending", None)
+            if token is not None:
+                session.call(
+                    "safe_edit_transaction", {"cancelTransactionId": token}
+                )
+            session.call("safe_edit_stat", {"files": [str(fixture)]})
+
+        def cached_dry_run() -> tuple:
+            value = session.call("safe_edit_transaction", cached_request)
+            token = value[0].get("transactionId")
+            if isinstance(token, str):
+                cached_state["pending"] = token
+            return value
+
+        def validate_cached_dry_run(value: tuple) -> None:
+            summary = value[0]
+            if not summary.get("dryRun") or not summary.get("sessionCacheUsed"):
+                raise AssertionError(summary)
+
+        results.append(
+            measure(
+                "mcp.transaction-dry-run-cached-hash",
+                cached_dry_run,
+                input_bytes=fixture_bytes,
+                iterations=args.iterations,
+                warmups=args.warmups,
+                validate=validate_cached_dry_run,
+                trace_memory=False,
+                setup=setup_cached_dry_run,
+                output_size=lambda value: value[1],
+            )
+        )
+        token = cached_state.pop("pending", None)
+        if token is not None:
+            session.call("safe_edit_transaction", {"cancelTransactionId": token})
         expected = hashlib.sha256(fixture.read_bytes()).hexdigest()
         dry_request = {
             "dryRun": True,

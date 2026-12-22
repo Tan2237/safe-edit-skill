@@ -7709,22 +7709,213 @@ def _normalize_stat_read_options(
     }
 
 
+_STAT_READ_LINE_END_RE = re.compile(r"\r\n|\r|\n")
+_STAT_READ_EXTRA_LINE_BREAKS = "\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_STAT_READ_FINDITER_LINE_RATIO = 5
+_STAT_READ_PATTERN_FIND_RATIO = 4
+_STAT_READ_PATTERN_WALK_LIMIT = 1024
+
+
+def _stat_read_split_lines(text: str) -> List[str]:
+    if any(char in text for char in _STAT_READ_EXTRA_LINE_BREAKS):
+        return _STAT_READ_LINE_RE.findall(text)
+    return text.splitlines(keepends=True)
+
+
+def _stat_read_break_count(
+    text: str,
+    end: int,
+    newline_style: Optional[str],
+    mixed_line_endings: Optional[bool],
+) -> int:
+    if mixed_line_endings is False:
+        if newline_style == "lf":
+            return text.count("\n", 0, end)
+        if newline_style == "crlf":
+            return text.count("\r\n", 0, end)
+        if newline_style == "cr":
+            return text.count("\r", 0, end)
+    if text.find("\r", 0, end) < 0:
+        return text.count("\n", 0, end)
+    return (
+        text.count("\n", 0, end)
+        + text.count("\r", 0, end)
+        - text.count("\r\n", 0, end)
+    )
+
+
+def _stat_read_take_lines(
+    text: str,
+    start: int,
+    count: int,
+    line_count: int,
+    split_lines: Optional[List[str]] = None,
+) -> List[str]:
+    if count <= 0:
+        return []
+    if split_lines is not None:
+        return split_lines[start - 1:start - 1 + count]
+    if (
+        line_count <= 512
+        or (start + count - 1) * _STAT_READ_FINDITER_LINE_RATIO > line_count
+    ):
+        split_lines = _stat_read_split_lines(text)
+        return split_lines[start - 1:start - 1 + count]
+    lines: List[str] = []
+    for index, match in enumerate(_STAT_READ_LINE_RE.finditer(text), 1):
+        if index < start:
+            continue
+        lines.append(match.group(0))
+        if len(lines) >= count:
+            break
+    return lines
+
+
+def _stat_read_pattern_stats(
+    text: str,
+    pattern: str,
+    line_count: int,
+    newline_style: Optional[str],
+    mixed_line_endings: Optional[bool],
+) -> Optional[Tuple[int, int, Optional[List[str]], int]]:
+    first = text.find(pattern)
+    if first < 0:
+        return None
+    match_line = (
+        _stat_read_break_count(
+            text, first, newline_style, mixed_line_endings
+        )
+        + 1
+    )
+    occurrences = text.count(pattern)
+    if occurrences * _STAT_READ_PATTERN_FIND_RATIO < line_count:
+        count = 0
+        position = 0
+        while True:
+            found = text.find(pattern, position)
+            if found < 0:
+                break
+            count += 1
+            line_end = _STAT_READ_LINE_END_RE.search(text, found)
+            if line_end is None:
+                break
+            position = line_end.end()
+        return match_line, count, None, first
+    split_lines = _stat_read_split_lines(text)
+    count = sum(1 for line in split_lines if pattern in line)
+    return match_line, count, split_lines, first
+
+
+def _stat_read_prev_break(text: str, limit: int) -> int:
+    chunk_end = limit
+    chunk_size = 256
+    while chunk_end > 0:
+        chunk_start = max(0, chunk_end - chunk_size)
+        newline = text.rfind("\n", chunk_start, chunk_end)
+        carriage = text.rfind("\r", chunk_start, chunk_end)
+        if newline >= 0 or carriage >= 0:
+            return newline if newline >= carriage else carriage
+        chunk_end = chunk_start
+        chunk_size *= 2
+    return -1
+
+
+def _stat_read_walk_pattern_window(
+    text: str,
+    first_match: int,
+    match_line: int,
+    start: int,
+    end: int,
+    kept_limit: int,
+) -> Tuple[List[str], bool]:
+    window_start = _stat_read_prev_break(text, first_match) + 1
+    for _ in range(match_line - start):
+        if window_start <= 0:
+            break
+        line_break_end = window_start - 1
+        if (
+            line_break_end > 0
+            and text[line_break_end] == "\n"
+            and text[line_break_end - 1] == "\r"
+        ):
+            search_limit = line_break_end - 1
+        else:
+            search_limit = line_break_end
+        window_start = _stat_read_prev_break(text, search_limit) + 1
+    window_end = window_start
+    for _ in range(end - start + 1):
+        line_end = _STAT_READ_LINE_END_RE.search(text, window_end)
+        if line_end is None:
+            window_end = len(text)
+            break
+        window_end = line_end.end()
+    window_slice = text[window_start:window_end]
+    window_lines = _stat_read_split_lines(window_slice)
+    return window_lines[:kept_limit], "\x00" in window_slice
+
+
+def _stat_read_scan_lines(
+    text: str,
+    start: int,
+    end: int,
+    kept_limit: int,
+    line_count: int,
+    split_lines: Optional[List[str]] = None,
+) -> Tuple[List[str], bool]:
+    full_window = start == 1 and end == line_count
+    if (
+        split_lines is None
+        and full_window
+        and line_count > 512
+        and kept_limit * _STAT_READ_FINDITER_LINE_RATIO <= line_count
+    ):
+        kept = _stat_read_take_lines(text, 1, kept_limit, line_count)
+        return kept, "\x00" in text
+    if split_lines is None and (
+        line_count <= 512
+        or end * _STAT_READ_FINDITER_LINE_RATIO > line_count
+    ):
+        split_lines = _stat_read_split_lines(text)
+    if split_lines is not None:
+        window = split_lines[start - 1:end]
+        has_nul = "\x00" in "".join(window)
+        return window[:kept_limit], has_nul
+    if full_window:
+        has_nul = "\x00" in text
+    else:
+        has_nul = False
+    kept: List[str] = []
+    for index, match in enumerate(_STAT_READ_LINE_RE.finditer(text), 1):
+        if index >= start:
+            line = match.group(0)
+            if "\x00" in line:
+                has_nul = True
+            if len(kept) < kept_limit:
+                kept.append(line)
+        if index >= end:
+            break
+    return kept, has_nul
+
+
 def _stat_read_window_draft(
-    text: str, read_spec: Dict[str, Any], line_count: int
+    text: str,
+    read_spec: Dict[str, Any],
+    line_count: int,
+    newline_style: Optional[str] = None,
+    mixed_line_endings: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    lines = _STAT_READ_LINE_RE.findall(text)
     pattern = read_spec.get("aroundPattern")
     match_line = None
     match_count = None
+    split_lines: Optional[List[str]] = None
+    first_match: Optional[int] = None
+    context_lines: Optional[int] = None
 
     if pattern is not None:
-        matches = [
-            index + 1
-            for index, line in enumerate(lines)
-            if pattern in _split_line_eol(line)[0]
-        ]
-        match_count = len(matches)
-        if match_count == 0:
+        stats = _stat_read_pattern_stats(
+            text, pattern, line_count, newline_style, mixed_line_endings
+        )
+        if stats is None:
             return {
                 "kind": "empty",
                 "start": 1,
@@ -7738,7 +7929,7 @@ def _stat_read_window_draft(
                 "limitTruncated": False,
                 "demand": 0,
             }
-        match_line = matches[0]
+        match_line, match_count, split_lines, first_match = stats
         context_lines = read_spec.get("contextLines", 40)
         start = max(1, match_line - context_lines)
         end = min(match_line + context_lines, line_count)
@@ -7765,7 +7956,6 @@ def _stat_read_window_draft(
             "demand": 0,
         }
 
-    window_raw = lines[start - 1:end]
     base = {
         "start": start,
         "reqEnd": end,
@@ -7774,7 +7964,34 @@ def _stat_read_window_draft(
         "matchLine": match_line,
         "matchCount": match_count,
     }
-    if "\x00" in "".join(window_raw):
+    if read_spec.get("explicitRange"):
+        max_lines = STAT_READ_RANGE_MAX_LINES
+        max_chars = STAT_READ_RANGE_MAX_CHARS
+    else:
+        max_lines = STAT_READ_DEFAULT_MAX_LINES
+        max_chars = STAT_READ_DEFAULT_MAX_CHARS
+
+    window_total = end - start + 1
+    kept_limit = min(window_total, max_lines)
+    if (
+        first_match is not None
+        and context_lines is not None
+        and context_lines <= _STAT_READ_PATTERN_WALK_LIMIT
+        and split_lines is None
+    ):
+        window_raw, has_nul = _stat_read_walk_pattern_window(
+            text,
+            first_match,
+            match_line,
+            start,
+            end,
+            kept_limit,
+        )
+    else:
+        window_raw, has_nul = _stat_read_scan_lines(
+            text, start, end, kept_limit, line_count, split_lines
+        )
+    if has_nul:
         return {
             **base,
             "kind": "nul",
@@ -7798,13 +8015,6 @@ def _stat_read_window_draft(
         window_out.append(line_out)
         window_trunc.append(was_truncated)
 
-    if read_spec.get("explicitRange"):
-        max_lines = STAT_READ_RANGE_MAX_LINES
-        max_chars = STAT_READ_RANGE_MAX_CHARS
-    else:
-        max_lines = STAT_READ_DEFAULT_MAX_LINES
-        max_chars = STAT_READ_DEFAULT_MAX_CHARS
-
     capped_lines: List[str] = []
     capped_trunc: List[bool] = []
     used_chars = 0
@@ -7823,8 +8033,8 @@ def _stat_read_window_draft(
         "kind": "normal",
         "cappedLines": capped_lines,
         "cappedTruncated": capped_trunc,
-        "windowLinesTotal": len(window_out),
-        "limitTruncated": len(capped_lines) < len(window_out),
+        "windowLinesTotal": window_total,
+        "limitTruncated": len(capped_lines) < window_total,
         "demand": used_chars,
     }
 
@@ -12433,7 +12643,11 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         read_spec = getattr(args, "_stat_read", None)
         if read_spec is not None:
             stat_result["_readDraft"] = _stat_read_window_draft(
-                text, read_spec, stat_result["lineCount"]
+                text,
+                read_spec,
+                stat_result["lineCount"],
+                stat_result["lineEnding"],
+                stat_result["mixedLineEndings"],
             )
         return stat_result
 
