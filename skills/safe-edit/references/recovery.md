@@ -13,8 +13,8 @@ edit --old X --new Y --expected-count 1
 +- FAIL -> Read the structured recovery fields:
     |
     +- failureClass = RETRYABLE
-    |   +- every edit has expected_count -> merge argumentsPatch into one dryRun
-    |   +- successful preview -> review it, then confirm only its transactionId
+    |   +- every edit has expected_count -> merge argumentsPatch into a --dry-run retry
+    |   +- successful preview -> review it, then resend the full request without --dry-run
     |   +- missing count or unsafe preview -> re-read; do not broaden the transaction
     |
     +- rootCause = count_mismatch
@@ -35,9 +35,10 @@ edit --old X --new Y --expected-count 1
 
 When `writeAttempted` is false, a prepare-stage retry does not require another
 stat. Because `argumentsPatch` is transaction-wide, merge it only when every
-edit operation has an explicit `expected_count`, force that retry to
-`dryRun: true`, review the preview, then confirm only its `transactionId`.
-Otherwise re-read instead of broadening the request. Use
+edit operation has an explicit `expected_count`, retry once with `--dry-run`,
+review the preview, then resend the full request without `--dry-run`; its hash
+guards are revalidated. Otherwise re-read instead of
+broadening the request. Use
 `--explain-match-failure` when no structured patch is available. `RETRYABLE`
 `argumentsPatch` is emitted only after an equivalent match check on the full
 target with the operation's context and expected count succeeds; failures
@@ -59,27 +60,12 @@ file before deletion. A `create` failure on an existing file may stream at most
 must not be converted automatically into an edit; inspect the existing file
 first.
 
-## Session hash guards
-
-`hash_guard_required` (`failureClass: RE_READ_REQUIRED`, `statRequired: true`)
-means `expectedSha256` was omitted for a file this MCP server process has not
-cached through `safe_edit_stat` or a prior successful write. Do not resend the
-same payload; run `safe_edit_stat` (or `read: true` to read the code window) and
-re-issue the edit.
-
-When a cached hash fallback fails with `hash_mismatch`, the server keeps the old
-cache entry and never adopts `actualSha256` on your behalf. Re-read or check the
-changed context, then either pass the verified `actualSha256` explicitly or run
-`safe_edit_stat` again. After `result_serialization` or other `statRequired: true`
-outcomes, affected cache entries were evicted; re-stat before retrying
-non-idempotent operations such as `append` or `prepend`.
-
 ## Match options
 
 | Option | Effect | When to use |
 |--------|--------|-------------|
 | transaction `autoEolMatch` | Exact first, then EOL-only matching for multiline targets and contexts | Default for transactions |
-| `--auto-match` | Auto-try: exact -> ignore-eol -> ignore-indent -> normalize-whitespace | Indentation or prose line-wrap drift; pair with `expected_count` and `dryRun` |
+| `--auto-match` | Auto-try: exact -> ignore-eol -> ignore-indent -> normalize-whitespace | Indentation or prose line-wrap drift; pair with `--expected-count` and `--dry-run` |
 | `--fuzzy` | Fuzzy matching (>=0.6); ignores per-line boundary whitespace, EOL style, and final EOL | Last-resort approximate text after re-reading |
 | `--fuzzy-workers auto\|N` | Conditional low-priority fuzzy processes; `1` forces serial, `N` is 2-8 | Large CPU-heavy fuzzy searches |
 | `--normalize-whitespace` | Collapse whitespace | Explicit prose/formatting recovery, not a structured-data default |

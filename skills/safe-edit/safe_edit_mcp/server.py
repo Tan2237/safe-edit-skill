@@ -555,8 +555,10 @@ def _validate_transaction_file(
         )
 
     action = item.get("action")
-    if action is not None and action not in ("edit", "batch", "create"):
-        raise ToolInputError(f"{label}.action must be edit, batch, or create")
+    if action is not None and action not in ("edit", "batch", "create", "remove"):
+        raise ToolInputError(
+            f"{label}.action must be edit, batch, create, or remove"
+        )
     has_text = "text" in item
     has_operations = "operations" in item
     if has_text and not isinstance(item["text"], str):
@@ -600,6 +602,34 @@ def _validate_transaction_file(
             raise ToolInputError(
                 f"{label}.lineEnding must be lf, crlf, or cr for create"
             )
+        return 0
+
+    if action == "remove":
+        if has_text or has_operations:
+            raise ToolInputError(
+                f"{label}.remove accepts only file, action, and expectedSha256"
+            )
+        for key in (
+            "encoding",
+            "inputEncoding",
+            "lineEnding",
+            "finalNewline",
+            "trimTrailingWhitespace",
+            "forceWrite",
+            "allowNul",
+            "followSymlink",
+            "diff",
+        ):
+            if key in item:
+                raise ToolInputError(
+                    f"{label}.{key} is not allowed for remove"
+                )
+        _validate_sha256(
+            item,
+            "expectedSha256",
+            label,
+            required=require_expected_sha256,
+        )
         return 0
 
     if has_text:
@@ -884,7 +914,9 @@ def _pending_total_bytes() -> int:
 
 
 def _remember_pending_transaction(
-    arguments: Dict[str, Any], prepared: Any = None
+    arguments: Dict[str, Any],
+    prepared: Any = None,
+    workspace_roots: Tuple[str, ...] = (),
 ) -> str:
     now = time.monotonic()
     _prune_pending_transactions(now)
@@ -940,6 +972,7 @@ def _remember_pending_transaction(
         "prepared": cached_prepared,
         "sizeBytes": retained_bytes,
         "detail": arguments.get("detail", "full"),
+        "workspaceRoots": tuple(workspace_roots),
     }
     return transaction_id
 
@@ -1083,7 +1116,7 @@ def _remember_transaction_session_cache(
     req_files = arguments.get("files")
     remembered: List[str] = []
     for index, item in enumerate(files):
-        if not isinstance(item, dict) or not _is_valid_digest(item.get("sha256")):
+        if not isinstance(item, dict):
             continue
         req_item = (
             req_files[index]
@@ -1092,9 +1125,16 @@ def _remember_transaction_session_cache(
             and isinstance(req_files[index], dict)
             else None
         )
-        for key in _transaction_file_cache_keys(
-            item, req_item, prepared, index
-        ):
+        keys = _transaction_file_cache_keys(item, req_item, prepared, index)
+        if item.get("removed") is True:
+            _evict_session_cache_keys(frozenset(keys))
+            for key in keys:
+                if key not in remembered:
+                    remembered.append(key)
+            continue
+        if not _is_valid_digest(item.get("sha256")):
+            continue
+        for key in keys:
             _put_session_cache_entry(key, item["sha256"], item)
             if key not in remembered:
                 remembered.append(key)
@@ -1198,12 +1238,12 @@ def _materialize_transaction_hashes(
             new_files.append(item)
             continue
         action = item.get("action")
-        is_edit = action in ("edit", "batch") or (
+        needs_hash = action in ("edit", "batch", "remove") or (
             action is None
             and isinstance(item.get("operations"), list)
             and "text" not in item
         )
-        if not is_edit or "expectedSha256" in item:
+        if not needs_hash or "expectedSha256" in item:
             new_files.append(item)
             continue
         fs = item.get("followSymlink")
@@ -1368,10 +1408,58 @@ def _configure_match_options(
     args.fuzzy_workers = value
 
 
+def _transaction_has_remove(arguments: Dict[str, Any]) -> bool:
+    files = arguments.get("files")
+    if not isinstance(files, list):
+        return False
+    return any(
+        isinstance(item, dict) and item.get("action") == "remove"
+        for item in files
+    )
+
+
+def _resolve_workspace_roots(values: Any) -> Tuple[str, ...]:
+    candidates = (os.getcwd(),) if values is None else values
+    if isinstance(candidates, (str, os.PathLike)):
+        candidates = (candidates,)
+    home = os.path.realpath(os.path.expanduser("~"))
+    roots: List[str] = []
+    for value in candidates:
+        if not isinstance(value, (str, os.PathLike)) or not os.fspath(value):
+            raise ToolInputError("workspace roots must be non-empty paths")
+        root = os.path.realpath(os.path.abspath(os.fspath(value)))
+        if not os.path.isdir(root):
+            problem = f"workspace root is not a directory: {root}"
+        elif os.path.dirname(root) == root or root == home:
+            problem = (
+                "workspace root cannot be a filesystem root or the "
+                f"user home directory: {root}"
+            )
+        else:
+            problem = None
+        if problem is not None:
+            raise ToolExecutionError(
+                problem,
+                reason="workspace_root_invalid",
+                details={
+                    "written": False,
+                    "statRequired": False,
+                    "recommendedAction": {
+                        "type": "configure_workspace_root",
+                        "confidence": 1.0,
+                    },
+                },
+            )
+        if root not in roots:
+            roots.append(root)
+    return tuple(roots)
+
+
 def execute_tool(
     name: str,
     raw_arguments: Any,
     *,
+    workspace_roots: Any = None,
     _cache_keys_out: Optional[List[FrozenSet[str]]] = None,
 ) -> Dict[str, Any]:
     """Execute one tool call with an already-decoded request object."""
@@ -1410,6 +1498,7 @@ def execute_tool(
         )
         _remember_stat_session_cache(summary)
     elif name == "safe_edit_transaction":
+        trusted_workspace_roots: Tuple[str, ...] = ()
         arguments = _normalize_transaction_arguments(arguments)
         _validate_transaction_arguments(
             arguments, require_expected_sha256=False
@@ -1464,6 +1553,9 @@ def execute_tool(
                     write_attempted=False,
                 )
                 prepared = pending.get("prepared")
+                trusted_workspace_roots = tuple(
+                    pending.get("workspaceRoots") or ()
+                )
                 tx_cache_keys = _pending_cache_keys(pending)
                 if prepared is None:
                     arguments_json = pending.get("argumentsJson")
@@ -1495,6 +1587,25 @@ def execute_tool(
                     "safe_edit_transaction", arguments
                 )
                 is_preview = arguments.get("dryRun", False) is True
+                if _transaction_has_remove(arguments):
+                    if not is_preview:
+                        raise ToolExecutionError(
+                            "remove requires dryRun:true preview, then "
+                            "confirm with only transactionId",
+                            reason="remove_preview_required",
+                            details={
+                                "written": False,
+                                "partialWrite": False,
+                                "statRequired": False,
+                                "recommendedAction": {
+                                    "type": "run_safe_edit_dry_run",
+                                    "confidence": 1.0,
+                                },
+                            },
+                        )
+                    trusted_workspace_roots = _resolve_workspace_roots(
+                        workspace_roots
+                    )
 
             if prepared is not None:
                 summary = _run_tool_stage(
@@ -1513,7 +1624,9 @@ def execute_tool(
                 args.dry_run = dry_run
                 summary = _run_tool_stage(
                     lambda: core.run_transaction_payload(
-                        args, {"files": _require_files(arguments)}
+                        args,
+                        {"files": _require_files(arguments)},
+                        trusted_workspace_roots=trusted_workspace_roots,
                     ),
                     failure_stage=(
                         "transaction_preview"
@@ -1530,6 +1643,7 @@ def execute_tool(
                         lambda: _remember_pending_transaction(
                             arguments,
                             getattr(args, "_prepared_transaction", None),
+                            trusted_workspace_roots,
                         ),
                         failure_stage="confirmation_cache_store",
                         write_attempted=False,
@@ -1610,6 +1724,14 @@ def _compact_compatibility_preview(
             )
             if key in item
         }
+        if item.get("removed"):
+            preview.pop("sha256", None)
+            preview.update(
+                _result_fields(item, ("removed", "removedSha256"))
+            )
+        elif item.get("wouldRemove"):
+            preview.pop("sha256", None)
+            preview["wouldRemove"] = True
         diff = item.get("diff")
         if isinstance(diff, str) and diff:
             preview["diff"] = diff
@@ -1893,8 +2015,18 @@ def _compact_success_result(summary: Dict[str, Any]) -> Dict[str, Any]:
                 "diffOmitted",
             ),
         )
-        if summary.get("dryRun") and isinstance(
-            item.get("operations"), list
+        if item.get("removed"):
+            compact_item.update(
+                _result_fields(item, ("removed", "removedSha256"))
+            )
+            compact_item.pop("sha256", None)
+        elif item.get("wouldRemove"):
+            compact_item["wouldRemove"] = True
+            compact_item.pop("sha256", None)
+        if (
+            summary.get("dryRun")
+            and not item.get("wouldRemove")
+            and isinstance(item.get("operations"), list)
         ):
             compact_item["operations"] = [
                 _result_fields(
@@ -2389,23 +2521,24 @@ TRANSACTION_OPERATION_SCHEMA = {
 TRANSACTION_ITEM_SCHEMA = {
     "type": "object",
     "description": (
-        "Edit an existing file with operations and optional expectedSha256 "
-        "(omitted hash uses the session stat/write cache), or create a new "
-        "file with text, encoding, and lineEnding. Edit items must not set "
-        "text; create items must not set operations, expectedSha256, "
-        "forceWrite, inputEncoding, or followSymlink. Unknown keys and "
-        "cross-field combinations are rejected by the server without "
-        "echoing arguments."
+        "Edit/batch an existing file with operations, create with text, "
+        "encoding, and lineEnding, or remove with only file, action, and "
+        "expectedSha256. Edit/remove hashes may come from the session cache. "
+        "Remove requires user authorization, trusted workspace roots, and "
+        "dryRun:true. Unknown keys and cross-field combinations are rejected."
     ),
     "properties": {
         "file": {"type": "string", "minLength": 1},
-        "action": {"type": "string", "enum": ["edit", "batch", "create"]},
+        "action": {
+            "type": "string",
+            "enum": ["edit", "batch", "create", "remove"],
+        },
         "expectedSha256": {
             "type": "string",
             "pattern": "^[0-9a-fA-F]{64}$",
             "description": (
-                "Explicit guard. Omit to reuse the session hash cached by a "
-                "prior safe_edit_stat or successful write."
+                "Explicit guard for edit/remove. Omit only when a prior "
+                "safe_edit_stat or successful write populated the session cache."
             ),
         },
         "operations": {
@@ -2472,7 +2605,7 @@ RESPONSE_DETAIL_SCHEMA = {
     "enum": ["compact", "full"],
     "default": "full",
     "description": (
-        "Use compact to omit routine success metadata; errors remain full."
+        "Compact omits routine edit metadata but keeps remove fields; errors stay full."
     ),
 }
 
@@ -2482,7 +2615,7 @@ TOOLS = [
         "title": "Check safe-edit runtime",
         "description": (
             "Check Python, temporary storage, locking, and target-directory "
-            "capabilities before a related edit set."
+            "capabilities when runtime or directory support is uncertain."
         ),
         "inputSchema": {
             "type": "object",
@@ -2561,15 +2694,19 @@ TOOLS = [
         "name": "safe_edit_transaction",
         "title": "Apply a safe-edit transaction",
         "description": (
-            "Apply raw structured text edits and controlled creates without "
-            "shell quoting or Base64. Edit items may omit expectedSha256 to use "
-            "the session hash cached by a prior safe_edit_stat or successful "
-            "write (explicit hash wins); uncached files fail with "
-            "hash_guard_required and must be statted first. Default direct "
-            "apply (dryRun false) fits single-file exact edits with "
-            "expected_count 1 and fresh hashes; use dryRun true for multi-file "
-            "batches, autoMatch/fuzzy, or multi-match regex, then confirm with "
-            "only transactionId. Cancel a preview with cancelTransactionId."
+            "Self-contained edits, creates, and requested removals; no Skill "
+            "document is needed. Stat files first (read:true for content). "
+            "Edit/remove may omit expectedSha256 only when the session cache "
+            "is populated. action:'remove' takes no other file options, refuses "
+            "symlinks, and requires dryRun:true then only transactionId to "
+            "confirm (direct remove is rejected); cancel with only "
+            "cancelTransactionId. Remove stays in trusted roots (--workspace-root "
+            "or cwd; filesystem root and home dir rejected). Direct apply fits "
+            "single-file exact expected_count:1 edits; use dryRun:true for "
+            "multi-file, autoMatch/fuzzy, multi-match regex, or uncertain line "
+            "edits. Reuse sha256 after edit/create; remove returns wouldRemove "
+            "(preview) or removed:true plus removedSha256 (no sha256) in compact "
+            "and full."
         ),
         "inputSchema": {
             "type": "object",
@@ -2737,7 +2874,9 @@ def _response_detail(name: str, arguments: Any) -> str:
     return detail if detail in ("compact", "full") else "full"
 
 
-def handle_message(message: Any) -> Optional[Dict[str, Any]]:
+def handle_message(
+    message: Any, *, workspace_roots: Any = None
+) -> Optional[Dict[str, Any]]:
     _prune_pending_transactions()
     if not isinstance(message, dict):
         return _rpc_error(None, -32600, "Invalid Request")
@@ -2784,29 +2923,13 @@ def handle_message(message: Any) -> Optional[Dict[str, Any]]:
                     "version": SERVER_VERSION,
                 },
                 "instructions": (
-                    "Call safe_edit_stat once for all related files before "
-                    "modifying, then pass its SHA-256 values to one batched "
-                    "safe_edit_transaction. Use dryRun for risky changes and "
-                    "confirm only with the returned transactionId; never "
-                    "resend the payload or repeat the same preview. Reuse each "
-                    "successful file result's sha256 as the next guard. "
-                    "Compact diffs are transaction-budgeted; set per-file "
-                    "diff:true only when a full structured diff is needed. "
-                    "Large compatibility text results retain a compact diff. "
-                    "Cancel an abandoned preview with only cancelTransactionId. "
-                    "On a RETRYABLE "
-                    "prepare error, keep the hashes and apply "
-                    "retryStrategy.argumentsPatch only in a dryRun when every "
-                    "edit has expected_count; otherwise re-read. Confirm a "
-                    "successful retry only with its transactionId. "
-                    "Prefer safe_edit_stat with read:true (and optional window "
-                    "fields) over host Read plus stat when reading target code: "
-                    "one call returns the content window, sha256, and seeds the "
-                    "session hash cache. Files already statted or written by "
-                    "this server may omit expectedSha256 in safe_edit_transaction "
-                    "(explicit hash wins); hash_guard_required means stat first. "
-                    "Direct apply fits single-file exact expected_count:1 edits; "
-                    "use dryRun for multi-file batches, autoMatch, or fuzzy."
+                    "No Skill document is needed. Call safe_edit_stat once for "
+                    "related files, then follow safe_edit_transaction's schema "
+                    "for edits, creates, and explicitly requested removals. Reuse "
+                    "returned hashes and structured recovery fields. Removal "
+                    "needs dryRun preview and stays within server-trusted "
+                    "workspace roots (--workspace-root or cwd; filesystem root "
+                    "and home dir rejected)."
                 ),
             },
         )
@@ -2827,7 +2950,10 @@ def handle_message(message: Any) -> Optional[Dict[str, Any]]:
         cache_keys_out: List[FrozenSet[str]] = []
         try:
             summary = execute_tool(
-                name, arguments, _cache_keys_out=cache_keys_out
+                name,
+                arguments,
+                workspace_roots=workspace_roots,
+                _cache_keys_out=cache_keys_out,
             )
         except ToolInputError as error:
             result = _tool_failure(error, name)
@@ -2936,7 +3062,11 @@ def _decode_wire_message(line: bytes) -> Any:
     return value
 
 
-def serve(input_stream: Any = None, output_stream: Any = None) -> None:
+def serve(
+    input_stream: Any = None,
+    output_stream: Any = None,
+    workspace_roots: Any = None,
+) -> None:
     source = input_stream or sys.stdin.buffer
     target = output_stream or sys.stdout.buffer
 
@@ -2959,33 +3089,51 @@ def serve(input_stream: Any = None, output_stream: Any = None) -> None:
         except (UnicodeDecodeError, ValueError, RecursionError, OverflowError):
             _write_message(target, _rpc_error(None, -32700, "Parse error"))
             continue
-        response = handle_message(message)
+        response = handle_message(message, workspace_roots=workspace_roots)
         if response is not None:
             _write_message(target, response)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if args:
-        if args[0] == "install":
-            from .installer import main as install_main
+    if args and args[0] == "install":
+        from .installer import main as install_main
 
-            return install_main(args[1:])
-        if args[0] == "doctor":
-            from .doctor import main as doctor_main
+        return install_main(args[1:])
+    if args and args[0] == "doctor":
+        from .doctor import main as doctor_main
 
-            return doctor_main(args[1:])
-        if args == ["--version"]:
-            print(SERVER_VERSION)
-            return 0
+        return doctor_main(args[1:])
+    if args == ["--version"]:
+        print(SERVER_VERSION)
+        return 0
+    workspace_roots: List[str] = []
+    index = 0
+    while index < len(args):
+        argument = args[index]
+        if argument == "--workspace-root" and index + 1 < len(args):
+            workspace_roots.append(args[index + 1])
+            index += 2
+            continue
+        if argument.startswith("--workspace-root="):
+            value = argument.split("=", 1)[1]
+            if value:
+                workspace_roots.append(value)
+                index += 1
+                continue
         print(
             "usage: safe-edit-mcp [--version] | "
+            "safe-edit-mcp [--workspace-root DIR]... | "
             "safe-edit-mcp install [options] | "
             "safe-edit-mcp doctor [options]",
             file=sys.stderr,
         )
         return 2
-    serve()
+    try:
+        serve(workspace_roots=workspace_roots or None)
+    except ToolExecutionError as error:
+        print(f"safe-edit-mcp: {error}", file=sys.stderr)
+        return 2
     return 0
 
 

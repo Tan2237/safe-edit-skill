@@ -1,6 +1,6 @@
-# safe-edit skill
+# safe-edit
 
-通用的安全文本编辑 Agent Skill。它用一个跨平台 Python 脚本检查和编辑已有文本文件，并尽量保留原文件的编码、BOM、行尾格式、普通权限和写入完整性。
+通用的安全文本编辑工具，提供自包含 MCP 和独立 CLI Skill 两种通道，尽量保留原文件的编码、BOM、行尾格式、普通权限和写入完整性。
 
 适合 Agent 修改源代码、配置文件、中文项目文件、MSVC/Windows 项目文件，以及任何不希望被 `cat`、`sed`、`Set-Content` 或临时脚本弄乱编码和 Git diff 的场景。
 
@@ -14,9 +14,10 @@
 - `transaction` 接收结构化多文件请求，先生成不可变 prepared plan，再按稳定顺序加锁并统一重验路径、身份与哈希后写入；失败时执行冲突安全的尽力回滚。
 - 结构化事务先精确匹配，再仅对多行目标或上下文回退到 LF/CRLF/CR 兼容匹配；混合行尾文件也无需为纯 EOL 差异开启 `autoMatch`。
 - MCP dry-run 默认返回有上限的精简 diff；只有预演结果成功进入有界缓存时才签发有效期最长 10 分钟的一次性 `transactionId`，确认时无需重传大 payload。
-- 成功写入会返回新 `sha256`，可直接作为下一轮 `expectedSha256`；`old == new` 操作会明确跳过。
+- 成功编辑或新建会返回新 `sha256`，可直接作为下一轮 `expectedSha256`；删除成功返回 `removed` 并驱逐缓存；`old == new` 操作会明确跳过。
 - Codex 插件及跨客户端安装器提供常驻 MCP 工具，直接接收结构化正文，避免 Base64、Windows argv 限制和重复启动 Python。
 - `create` 受控新建任务成果文件：拒绝覆盖、要求父目录已存在，并强制显式选择编码和行尾。
+- MCP `action: "remove"` 强制先 dry-run 预演、再凭 `transactionId` 确认删除受信工作区内的普通文件；复验路径、身份与哈希并支持事务回滚，拒绝符号链接和越界路径。
 - `convert` 显式转换编码、行尾、最终换行，或清理尾随空白；ASCII space/tab 优先走分阶段短运行快路，复杂或残留模式回退 regex；普通编辑仍保留原格式。
 - 自动检测并保留 `utf-8`、`utf-8-bom`、`gbk`、UTF-16 BOM，以及清晰 NUL 模式下的无 BOM UTF-16。
 - 支持手动指定 `shift-jis`、`big5`、`latin-1`、`utf-16-le`、`utf-16-be`。
@@ -41,19 +42,18 @@
 
 ## 安装
 
-### 仅安装 Skill / CLI 回退
+### 安装独立 CLI Skill（无 MCP）
 
-现有安装方式保持兼容，适合尚不支持 MCP 的 Agent：
+适合无法使用 MCP 的 Agent；只安装 CLI 工作流和 `safe_edit.py`，不注册服务：
 
 ```bash
-npx skills add Tan2237/safe-edit-skill
-npx skills add Tan2237/safe-edit-skill -g
-npx skills add Tan2237/safe-edit-skill -a opencode
-npx skills add Tan2237/safe-edit-skill -a claude-code
+npx skills add Tan2237/safe-edit-skill -s safe-edit
+npx skills add Tan2237/safe-edit-skill -g -s safe-edit
+npx skills add Tan2237/safe-edit-skill -a opencode -s safe-edit
+npx skills add Tan2237/safe-edit-skill -a claude-code -s safe-edit
 ```
 
-这一路径安装 `skills/safe-edit/` 下的工作流和 `safe_edit.py`，
-不会自动注册常驻 MCP 服务。
+该 Skill 及其 references 只描述 CLI，不包含 MCP 的令牌或会话缓存操作。
 
 ### 安装跨客户端 MCP 命令（推荐）
 
@@ -70,34 +70,44 @@ uv tool install git+https://github.com/Tan2237/safe-edit-skill.git
 - `safe-edit`：原 CLI 回退。
 - `safe-edit-mcp`：常驻 stdio MCP 服务及跨客户端安装器。
 
-该 Python 包提供命令与 MCP 实现，不把 `SKILL.md`/`references` 安装到全局 skill 目录；
-Agent 工作流仍由上面的 Skill 安装方式或 Codex 插件提供。安装版 doctor 无法定位
-canonical 文档时会明确报告“不可验证”并给出 warning，而不是把缺失文档当作匹配。
+MCP 工作流由 initialize、工具 schema 和结构化错误提供，**无需加载 Skill**。
+该 Python 包不把 `SKILL.md`/`references` 安装到全局 skill 目录；安装版 doctor
+无法定位 canonical 文档时会明确报告“不可验证”并给出 warning。
 
 ```bash
 safe-edit-mcp --version
 safe-edit-mcp install --client all --scope project --project-dir . --dry-run
 ```
 
+### 可选：MCP → CLI 自动回退
+
+默认 MCP 和 CLI 通道都不安装路由。确需自动回退时，同时安装两个独立 Skill：
+
+```bash
+npx skills add Tan2237/safe-edit-skill -s safe-edit safe-edit-router
+```
+
+`safe-edit-router` 只选择通道；MCP 可用时遵循工具 schema，不可用时加载 CLI Skill。
+
 ## Codex 结构化工具（推荐）
 
-仓库自带 Codex marketplace 和插件清单，可直接安装 skill 与常驻 MCP：
+仓库自带 Codex marketplace 和插件清单。先按上文安装 `safe-edit-mcp` 并确保其在
+`PATH` 中，再执行：
 
 ```bash
 codex plugin marketplace add Tan2237/safe-edit-skill
 codex plugin add safe-edit-skill@safe-edit
 ```
 
-仓库根目录的 `.codex-plugin/plugin.json` 会加载 `skills/` 与
-`.mcp.json`。插件启用后提供三个工具：
+仓库根目录的 `.codex-plugin/plugin.json` 只加载 `.mcp.json`，不安装 Skill。
+插件启用后提供三个自包含工具：
 
 - `safe_edit_preflight`：检查 Python、临时目录、锁和目标目录能力。
 - `safe_edit_stat`：一次检查一个或多个文件，返回 `editStrategy` 与 SHA-256；
   对对象项传 `read: true` 时可在同一次文件快照中返回有界代码片段与 `readWindow`。
-- `safe_edit_transaction`：直接接收 `old`、`new`、`text` 和 `operations`，
-  支持省略 `expectedSha256` 使用服务端会话哈希缓存兜底（显式哈希优先），
-  dry-run 先生成不可变 prepared plan；只有结果成功进入有界缓存时才返回一次性
-  `transactionId`，有效期最长 10 分钟。
+- `safe_edit_transaction`：直接接收结构化编辑、新建和 `action: "remove"` 删除，
+  支持会话哈希缓存、dry-run prepared plan 和一次性 `transactionId`；删除限制在
+  服务启动时的受信工作区内，并复用事务复验与回滚。
 
 推荐一次批量 `stat`，随后一次批量 transaction。MCP 服务是常驻进程，
 只导入一次编辑内核并只构建一次参数解析器；普通热路径不启动子进程（大型 fuzzy 查找除外），
@@ -172,16 +182,16 @@ MCP 常驻进程内的会话哈希缓存。宿主内置 Read 工具不会写服�
 
 会话哈希缓存与直写边界规则：
 
-- 缓存由每次成功的 `safe_edit_stat`（无论是否 `read`、`compact` 或 `full`）和每次成功的非 dryRun 事务写入（含 `transactionId` 确认与 create 新文件）刷新；容量上限 1,024 项，超出淘汰最旧条目。
-- `safe_edit_transaction` 的 edit/batch 条目显式传 `expectedSha256` 时永远优先（即使过期也不被缓存覆盖）；省略时查本会话缓存，命中则补入并继续走原有完整文件 SHA-256 校验与提交复验，结果带 `sessionCacheUsed: true`。服务端不支持也**不允许**从未读取/缓存过的文件凭锚点盲写。
+- 缓存由每次成功的 `safe_edit_stat`（无论是否 `read`、`compact` 或 `full`）和每次成功的非 dryRun 编辑/新建（含 `transactionId` 确认与 create）刷新；删除成功驱逐对应项。容量上限 1,024 项，超出淘汰最旧条目。
+- `safe_edit_transaction` 的 edit/batch/remove 条目显式传 `expectedSha256` 时永远优先（即使过期也不被缓存覆盖）；省略时查本会话缓存，命中则补入并继续走完整文件 SHA-256 校验与提交复验，结果带 `sessionCacheUsed: true`。服务端不支持也**不允许**从未读取/缓存过的文件凭锚点盲写。
 - 未命中缓存的省略哈希请求在 core 执行前整体拒绝（磁盘零写入），返回 `isError: true` 与 `failureReason: "hash_guard_required"`、`failureClass: "RE_READ_REQUIRED"`、`statRequired: true` 及 `missingSha256Files`；此时先调用 `safe_edit_stat`（可用 `read: true`）再重试。
 - `hash_mismatch` 时服务端不会把 `actualSha256` 写进缓存；缓存里的旧哈希继续保留，下次仍安全失败（fail-closed），直到重新 `stat` 或显式传经核对的 `actualSha256`。prepare 阶段失败和 `dryRun` 失败保留缓存；提交写入/回滚不确定或内部异常会驱逐本次目标文件缓存。
 - `dryRun` 在生成 `transactionId` 前就已把 `expectedSha256` 物化进缓存请求/prepared plan，因此 `transactionId` 确认不依赖会话缓存后续状态。
 - 防重复写入保护：如果写入已执行但结果序列化失败（`result_serialization`）或错误格式化失败（`error_serialization`），服务端会驱逐目标文件缓存（无法确定目标时清空整个会话缓存），返回 `statRequired: true`。此时**必须先重新 `stat` 核对文件再重试** `append`/`prepend` 等非幂等操作，切勿直接盲重试。
-- 直写（默认 `dryRun: false`）白名单：单文件局部 `edit`、`expected_count: 1`、有新鲜哈希（刚 `stat` 或成功写入）、未开 `autoMatch`/`fuzzy`（默认 `autoEolMatch` 允许）。触发 `dryRun: true` 的红线：跨多文件批量（如 ≥3 文件）、开启 `autoMatch`/`fuzzy`、多匹配或无上限正则替换、不确定的行级结构修改。
+- 直写（默认 `dryRun: false`）白名单：单文件局部 `edit`、`expected_count: 1`、有新鲜哈希（刚 `stat` 或成功写入）、未开 `autoMatch`/`fuzzy`（默认 `autoEolMatch` 允许）。触发 `dryRun: true` 的红线：任意多文件事务、开启 `autoMatch`/`fuzzy`、多匹配或无上限正则替换、不确定的行级结构修改；其中每次删除由服务端强制预演，直删会被拒绝。
 
-dry-run 会先生成不可变 prepared plan，并为每个文件返回精简 `diff` 与
-`resultSha256`。只有计划成功进入有界缓存时，顶层才会返回一次性事务 ID；
+dry-run 会先生成不可变 prepared plan；编辑/新建预演每项返回精简 `diff` 与
+`resultSha256`（删除预演返回 `wouldRemove`，无 diff 和新哈希）。只有计划成功进入有界缓存时，顶层才会返回一次性事务 ID；
 缓存已满时会拒绝新的 dry-run admission，不会逐出尚未过期的已签发 token。
 确认缓存最多保留 32 个 token、合计 128 MiB，单项最多 64 MiB；不再需要的
 预演可只传 `{"cancelTransactionId":"..."}` 取消并释放，不会写入文件。
@@ -195,8 +205,8 @@ dry-run 会先生成不可变 prepared plan，并为每个文件返回精简 `di
 canonical path、parent/target identity 与原始哈希。缓存的是 prepared plan 时，
 确认不会重跑解码、匹配或编辑计算；若计划超过 MCP prepared 保留阈值，则缓存
 有界 JSON 请求，确认时会重新 prepare。也可以用 `dryRun: false` 直接提交完整请求。
-成功结果中每个文件的 `sha256` 是落盘后的新 guard，后续迭代无需重新
-`safe_edit_stat`。
+编辑或新建成功结果中的 `sha256` 是落盘后的新 guard，后续迭代无需重新
+`safe_edit_stat`；删除成功不返回新哈希，并驱逐对应缓存。
 
 结构化事务默认启用 `autoEolMatch`：先做精确匹配，仅在未找到时对多行
 `old` 或上下文追加 EOL-only 回退，因此可处理 CRLF、LF、CR 与混合行尾，
@@ -219,8 +229,9 @@ CLI 保留为未加载插件时的兼容回退。
 
 ## Claude Code、Cursor、OpenCode、VS Code 与 Kimi Code
 
-这些客户端都连接同一个 `safe-edit-mcp` stdio 进程；每个客户端或工作区
-只启动一个常驻进程，工具调用不会重复启动 Python。统一安装器只合并
+这些客户端都使用 `safe-edit-mcp` 命令；每个客户端或工作区各自启动一个常驻
+stdio 进程，会话哈希缓存和 `transactionId` 不跨进程共享，同一进程内的调用
+不会重复启动 Python。统一安装器只合并
 `safe-edit` 条目，不覆盖其它 MCP 配置；修改已有 JSON 前会创建
 `.safe-edit.bak` 备份。备份以独占方式创建、不跟随符号链接，POSIX 权限为 `0600`。
 备份可能包含其它 server 的敏感配置，不应提交或分享；本仓库用 `*.safe-edit.bak*`
@@ -249,8 +260,12 @@ safe-edit-mcp install --client cursor --scope user --dry-run --json
 
 项目级 `.mcp.json` 由 Claude Code、Kimi Code（读取 git 根目录）和 Codex
 插件共用，安装器按真实路径去重，只写一次。项目条目使用可移植的
-`safe-edit-mcp` 命令名，不写本机绝对路径；每台机器需先安装并让该命令在 `PATH`
-中可用。Kimi 的用户级配置独立，并遵循 `KIMI_CODE_HOME`；未设置时使用
+`safe-edit-mcp --workspace-root .`，不写本机绝对路径；每台机器需先安装并让该命令
+在 `PATH` 中可用。未显式配置根目录时，MCP 以启动工作目录作为删除边界；可重复
+`--workspace-root DIR` 配置多个受信根目录，模型不能在请求中覆盖它们。文件系统根
+目录和用户主目录不能作为删除根；根目录只在执行删除时校验，不影响普通编辑、新建
+或服务启动。显式传入自定义 `invocation` 时安装器原样使用其参数，不自动追加根参数。
+Kimi 的用户级配置独立，并遵循 `KIMI_CODE_HOME`；未设置时使用
 `~/.kimi-code/mcp.json`。项目级 stdio 配置还受客户端 workspace trust 约束，
 CI 需按客户端文档显式信任工作区。Codex CLI 的用户级配置是
 `~/.codex/config.toml` 的 TOML 表，安装器不写 TOML，Codex 继续使用插件
@@ -283,10 +298,10 @@ safe-edit-mcp doctor --json --skill-dir ~/.agents/skills/safe-edit
 2 用法或内部错误。`--core-sha256` 只输出当前核心哈希，`--no-handshake`
 跳过握手。
 
-## Recommended Workflow
+## MCP Workflow
 
-插件工具可用时，先用 `safe_edit_preflight` 检查能力，再把所有相关文件
-放进一次 `safe_edit_stat` 调用。CLI 回退流程如下：
+MCP 无需加载 Skill。把所有相关文件放进一次 `safe_edit_stat` 调用；仅在运行时或
+目标目录能力不确定时先调用 `safe_edit_preflight`。独立 CLI Skill 的检查流程如下：
 
 ```bash
 python skills/safe-edit/safe_edit.py preflight --file foo.cpp --json
@@ -306,8 +321,8 @@ python skills/safe-edit/safe_edit.py stat-many --request-stdin --json
 如果 `python` 和 `py -3` 都不可用，应优先使用宿主提供的 Python
 运行时绝对路径；仍无法执行时，在修改任何文件前停止。
 
-MCP 结构化工具可用时，所有已有文件编辑都使用 `safe_edit_transaction`。
-只有 MCP 不可用时，才按返回的 `editStrategy` 选择回退工具：
+MCP 的编辑、新建和明确删除统一使用 `safe_edit_transaction`。
+独立 CLI Skill 按返回的 `editStrategy` 选择编辑工具：
 
 | editStrategy | 含义 |
 |---|---|
@@ -316,14 +331,14 @@ MCP 结构化工具可用时，所有已有文件编辑都使用 `safe_edit_tran
 
 如果回退策略是 `safe-edit`，后续对该文件的所有回退编辑都应使用 safe-edit。
 
-### 工作流硬规则
+### MCP 工作流硬规则
 
 1. 相关文件一次批量 `safe_edit_stat`，缓存每个 `sha256`；需要同时读代码片段时在对象项加 `read: true`（一次返回片段与哈希并写入服务端会话缓存）。
-2. 成功写入后直接复用返回的 `sha256`（服务端会话缓存也会同步刷新）；省略 `expectedSha256` 仅限本服务已 `stat` 或写过的文件，未缓存须先 `stat`。仅在重建无哈希、写阶段可能失败或结果不确定时重新 stat。
-3. 单文件精确 `edit`（`expected_count: 1`、新鲜哈希、无 `autoMatch`/`fuzzy`）默认直写；风险修改（多文件批量、`autoMatch`/`fuzzy`、多匹配正则或不确定行修改）只做一次 `dryRun`；确认只发 `{"transactionId":"..."}`，不重传 files/options；放弃时只发 `{"cancelTransactionId":"..."}`，不会写入。
-4. 同一请求不重复 preview；token 过期或已消费时重新 stat 并开启新预演。
+2. 成功编辑或新建后直接复用返回的 `sha256`（会话缓存同步刷新）；省略 `expectedSha256` 仅限本服务已 `stat` 或写过的文件，未缓存须先 `stat`。删除成功返回 `removed: true`，不签发新哈希并驱逐对应缓存。
+3. 单文件精确 `edit`（`expected_count: 1`、新鲜哈希、无 `autoMatch`/`fuzzy`）默认直写；多文件事务、`autoMatch`/`fuzzy`、多匹配或无上限正则、不确定行修改只做一次 `dryRun`。删除强制 `dryRun: true`（直删返回 `remove_preview_required`，零写入）。确认只发 `{"transactionId":"..."}`，不重传 files/options；放弃时只发 `{"cancelTransactionId":"..."}`，不会写入。
+4. 同一请求不重复 preview；过期或已消费 token 均不复用。因 token 状态需要重试时重新 stat 并预演；编辑/新建确认成功后复用返回哈希，删除确认后对应缓存已驱逐。
 5. compact diff 有事务总预算（240 行 / 32,000 字符），检查 `diffBudget`、`diffTruncatedBy`、`diffOmitted`；需要完整 diff 时只对指定文件设 `diff: true`。
-6. 正常 stat 和 transaction 使用 `detail: "compact"` 精简成功结果，保留编辑哈希、预览 diff 和异常写入状态；错误始终完整返回。只用 transactionId 确认时会沿用预览的 detail；需要诊断或编码元数据时改用 `detail: "full"`（默认）。
+6. 正常 stat 和 transaction 使用 `detail: "compact"` 精简成功结果，保留编辑哈希、预览 diff、`wouldRemove`/`removed`/`removedSha256` 和异常写入状态；错误始终完整返回。只用 transactionId 确认时会沿用预览的 detail；需要诊断或编码元数据时改用 `detail: "full"`（默认）。
 
 | 场景 | 调用次数 |
 |---|---|
@@ -336,9 +351,8 @@ MCP 结构化工具可用时，所有已有文件编辑都使用 `safe_edit_tran
 
 以下示例假设从源码仓库根目录运行；通过 pipx/uv 安装后，也可把
 `python skills/safe-edit/safe_edit.py` 换成 `safe-edit`。Windows 上如果
-`python` 不在 `PATH`，可以用 `py -3` 替代；这只适用于 CLI 示例。仓库根目录
-`.mcp.json` 使用 `python` 启动 MCP，只有 `py -3` 时应改用安装器生成的
-`safe-edit-mcp` 条目，或调整本机 MCP 启动配置。
+`python` 不在 `PATH`，CLI 示例可改用 `py -3`。仓库根目录 `.mcp.json` 使用
+`safe-edit-mcp --workspace-root .` 启动 MCP；运行前需按上文安装并确保命令在 `PATH` 中。
 
 ```bash
 python skills/safe-edit/safe_edit.py preflight --json
@@ -392,8 +406,15 @@ python skills/safe-edit/safe_edit.py create \
 
 ## 受控删除文件
 
-仅当任务明确要求删除某个文件时使用 `remove-file`。先运行 `stat --json`
-取得当前内容的 SHA-256，再把工作区根目录和哈希一并传入：
+仅当用户明确要求删除文件时才执行。MCP 先 `stat`，再用一次 dry-run 预演；已缓存文件可省略哈希：
+
+```json
+{"dryRun": true, "files": [{"file": "path/to/obsolete.txt", "action": "remove"}]}
+```
+
+预演返回 `wouldRemove: true`（无 diff），目标保持不变；核对路径、当前哈希和大小后只发送返回的 `transactionId` 确认，直接发送 `remove`（`dryRun` 为 false 或省略）会被拒绝。删除仅接受普通文件，拒绝目录、符号链接和受信根目录之外的路径，也不允许文件系统根目录或用户主目录作为删除根；成功后返回 `removed: true` 和 `removedSha256`，原始 generation 在事务成功前可用于回滚。
+
+独立 CLI 使用 `remove-file`。先运行 `stat --json` 取得当前 SHA-256，再把工作区根目录和哈希一并传入：
 
 ```bash
 python skills/safe-edit/safe_edit.py stat --file path/to/obsolete.txt --json
@@ -411,7 +432,7 @@ python skills/safe-edit/safe_edit.py remove-file \
 
 安全约束：
 
-- 一次只能删除一个工作区根目录内的普通文件。
+- MCP 可在同一事务删除多个明确列出的文件；CLI `remove-file` 一次只删除一个。
 - 拒绝目录、符号链接、通配符和递归删除。
 - 文件内容或身份在检查后发生变化时拒绝删除。
 - `--expected-sha256` 必须与当前文件内容一致。
@@ -896,13 +917,9 @@ parent/target identity 和输入哈希，再直接写入计划字节，不重跑
 `fsync` 和内容复验后才进入发布步骤。编辑已有文件时，事务先用 no-replace 操作把
 当前 basename claim 到随机 quarantine，复验 identity、SHA-256、mode、size 和
 mtime，再用 no-replace 操作把完整 stage 安装为目标 basename；创建文件只会安装
-已经完整复验的 stage。所有编辑的原始 quarantine 会保留到全部 planned mutation
-完成 post-install 复验，且全部 pinned 父目录通过最终 validation sweep。两个
-no-replace 步骤之间，目标 basename 可能短暂不存在。
+已经完整复验的 stage。删除操作只 claim 并复验原始 generation，不安装 stage；目标 basename 随后缺失。所有编辑和删除的原始 quarantine 会保留到全部 planned mutation 完成复验，且全部 pinned 父目录通过最终 validation sweep。两个 no-replace 步骤之间，编辑目标 basename 可能短暂不存在。
 
-rollback 同样先把事务输出 no-replace claim 到新的 quarantine，验证它仍是本事务
-写入的 generation，才 no-replace 恢复原始 generation 或删除本事务创建的文件；
-它不会覆盖已经出现的未知或外部目标。Linux 需要 `renameat2(RENAME_NOREPLACE)`，
+rollback 对编辑和新建先 claim 并验证事务输出，再恢复原始 generation 或删除本事务创建的文件；删除回滚仅在目标 basename 仍缺失时 no-replace 恢复原始 generation。它不会覆盖已经出现的未知或外部目标。Linux 需要 `renameat2(RENAME_NOREPLACE)`，
 macOS 需要 `renameatx_np(RENAME_EXCL)`，Windows 使用不允许覆盖的
 `MoveFileExW`。平台或文件系统缺少所需 primitive 时会安全失败，而不会退回到
 可能覆盖其它 generation 的实现。
@@ -929,8 +946,7 @@ parent identity=(device=..., inode=..., file_type=...); best-effort path=...`。
 parent 和 basename 为准；path 仅供定位，父目录被重新绑定后可能已过时。`written`、
 `rolledBack`、`partialWrite` 和 `rollbackConflict` 用于判断真实结果。
 
-每个预演文件返回计划值 `resultSha256`；每个成功落盘或无字节变化的文件返回
-当前 `sha256`。字面编辑中 `old` 与 `new` 完全相同时，操作结果为
+每个预演编辑或新建返回计划值 `resultSha256`；成功落盘或无字节变化时返回当前 `sha256`。删除预演返回 `wouldRemove`，确认后返回 `removed` 和 `removedSha256`，不返回新 `sha256`；compact 与 full 一致保留这些删除字段，compact 预览不附原文件 `sha256`。字面编辑中 `old` 与 `new` 完全相同时，操作结果为
 `skipped: true`、`reason: old_equals_new`。返回的 `atomicity` 为
 `prevalidated-with-rollback`，`crashAtomic` 为 `false`；事务不保证进程崩溃、
 断电、跨文件系统或跨文件的全局原子提交。
@@ -960,16 +976,16 @@ GitHub Actions 在 Windows、Linux、macOS 上分别运行 Python 3.9 与最新 
 | --- | --- |
 | `safe_edit_preflight` | 常驻结构化工具：检查运行时、临时目录、锁和目标目录能力 |
 | `safe_edit_stat` | 常驻结构化工具：批量检查文件并返回 SHA-256，可选 `read: true` 同快照返回有界片段并填充会话缓存 |
-| `safe_edit_transaction` | 常驻结构化工具：直接传递正文并执行受保护事务，已缓存文件可省略 `expectedSha256` |
+| `safe_edit_transaction` | 自包含编辑、新建和受控删除；已缓存文件可省略 `expectedSha256`，无需 Skill |
 | `preflight` | CLI 回退：检查运行时、载荷传输、临时目录、锁和目标目录能力 |
 | `stat-many` | 在一个进程内检查多个文件并返回逐文件摘要和 SHA-256 |
 | `transaction` | 结构化多文件预演、写入和失败回滚 |
 | `create` | 受控创建不存在的任务成果文件；要求显式编码和行尾 |
 | `remove-file` | 受控删除一个明确指定的普通文件；要求工作区根目录和 SHA-256 |
-| `--workspace-root DIR` | `remove-file` 的强制路径边界 |
+| `--workspace-root DIR` | CLI `remove-file` 的路径边界；MCP 启动时的受信删除根目录，可重复配置 |
 | `--expected-sha256 HASH` | 要求当前文件 SHA-256 与 `stat` 输出一致 |
 | `--request-stdin` / `--request-file PATH` / `--request-base64 B64` | 读取 `stat-many` 或 transaction JSON |
-| `--encoding` | 指定目标文件编码，默认 `auto` |
+| `--encoding` | 指定输入解码，默认 `auto`；输出编码由 `--to-encoding` 控制 |
 | `--to-encoding` | 指定输出编码，默认 `preserve` |
 | `--to-line-ending` | 指定输出行尾，支持 `preserve`、`lf`、`crlf`、`cr` |
 | `--final-newline` | 控制最终换行，支持 `preserve`、`ensure`、`strip` |

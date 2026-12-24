@@ -315,8 +315,14 @@ def install_configs(
     invocation: Optional[Invocation] = None,
     code_cli: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Write client configs; explicit invocation keeps its exact args."""
     selected = _expand_clients(clients)
     server = invocation or _server_invocation(portable=scope == "project")
+    if invocation is None and scope == "project":
+        server = Invocation(
+            server.command,
+            (*server.args, "--workspace-root", "."),
+        )
     files_by_path: Dict[str, FileAction] = {}
     clients_by_path: Dict[str, List[str]] = {}
     commands: List[CommandAction] = []

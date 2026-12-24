@@ -19,7 +19,7 @@ not the same as completing a semantic merge.
    For other mixed encodings, use `inputEncoding`/`encoding` `latin-1` to
    remove markers byte-for-byte, then re-stat before normal text edits.
 6. For a risky merge, use one dry-run with per-file `diff: true` when a full
-   diff is needed, review it, then confirm only with its `transactionId`.
+   diff is needed, review it, then resend the full request without `--dry-run`.
 7. Immediately after removing markers, build, compile, and run the targeted
    tests. A file with no markers can still be semantically wrong.
 8. On `rollbackConflict`, `hash_mismatch`, or uncertain write state, re-read the

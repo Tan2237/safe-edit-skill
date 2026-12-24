@@ -7194,8 +7194,30 @@ def resolve_remove_path(path_value: str, workspace_root_value: Optional[str]) ->
     try:
         path.relative_to(root)
     except ValueError:
-        fail(f"refusing to remove file outside workspace root: {path}")
+        error = SafeEditError(
+            f"refusing to remove file outside workspace root: {path}"
+        )
+        setattr(error, "_outside_workspace_root", True)
+        raise error
     return path, root
+
+
+def resolve_remove_path_in_roots(
+    path_value: str, workspace_roots: Any
+) -> Tuple[Path, Path]:
+    roots = tuple(workspace_roots or ())
+    if not roots:
+        fail("transaction remove requires a trusted workspace root")
+    outside: Optional[SafeEditError] = None
+    for root in roots:
+        try:
+            return resolve_remove_path(path_value, root)
+        except SafeEditError as exc:
+            if not getattr(exc, "_outside_workspace_root", False):
+                raise
+            outside = exc
+    assert outside is not None
+    raise outside
 
 
 def resolve_create_path(path_value: str) -> Path:
@@ -7655,7 +7677,15 @@ def request_item_args(
         True if parent_auto_eol is None else bool(parent_auto_eol)
     )
 
-    if action == "create":
+    if action == "remove":
+        expected = child.expected_sha256
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+            fail(f"remove request for {file_value} requires expectedSha256 from stat")
+        child.command = "remove-file"
+        child.workspace_root = None
+        child.diff = False
+        child._compact_diff = False
+    elif action == "create":
         text_value = item.get("text")
         if not isinstance(text_value, str):
             fail(f"create request for {file_value} requires string text")
@@ -8417,7 +8447,7 @@ class PreparedFilePlan(NamedTuple):
     follow_symlink: bool
     original_sha256: Optional[str]
     output: bytes
-    output_sha256: str
+    output_sha256: Optional[str]
     summary: _PreparedFrozenDict
     force_write: bool
     backup_suffix: str
@@ -8685,6 +8715,12 @@ def prepare_transaction_payload(
                 target = resolve_create_path(
                     requested_path
                 ).resolve(strict=False)
+            elif child.command == "remove-file":
+                target, workspace_root = resolve_remove_path_in_roots(
+                    requested_path,
+                    getattr(child, "_trusted_workspace_roots", ()),
+                )
+                child.workspace_root = str(workspace_root)
             else:
                 target = resolve_target_path(
                     requested_path,
@@ -8787,6 +8823,16 @@ def prepare_transaction_payload(
             raise error from exc
 
         raw_plan = getattr(child, "_transaction_plan", None)
+        if child.command == "remove-file":
+            raw_plan = {
+                "path": preview["file"],
+                "action": "remove",
+                "output": b"",
+                "outputSha256": None,
+                "originalSha256": preview["sha256"],
+                "inputSizeBytes": preview["sizeBytes"],
+                "summary": preview,
+            }
         if not isinstance(raw_plan, dict):
             fail(f"transaction failed to prepare file: {child.file}")
         prepared_path = Path(str(raw_plan["path"]))
@@ -8825,17 +8871,12 @@ def prepare_transaction_payload(
         raw_input_bytes = raw_plan.get("inputSizeBytes")
         if not isinstance(output, bytes):
             fail(f"transaction prepared invalid output: {child.file}")
-        if (
-            not isinstance(output_sha256, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", output_sha256)
-        ):
-            fail(f"transaction prepared invalid output hash: {child.file}")
         if not isinstance(raw_input_bytes, int) or raw_input_bytes < 0:
             fail(f"transaction prepared invalid input size: {child.file}")
 
         action = str(raw_plan.get("action", ""))
         original_sha256 = raw_plan.get("originalSha256")
-        if action == "edit":
+        if action in ("edit", "remove"):
             if (
                 not isinstance(original_sha256, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", original_sha256)
@@ -8848,6 +8889,14 @@ def prepare_transaction_payload(
             original_sha256 = None
         else:
             fail(f"transaction prepared invalid action: {child.file}")
+        if action == "remove":
+            if output or output_sha256 is not None:
+                fail(f"transaction remove prepared unexpected output: {child.file}")
+        elif (
+            not isinstance(output_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", output_sha256)
+        ):
+            fail(f"transaction prepared invalid output hash: {child.file}")
 
         summary = raw_plan.get("summary", preview)
         if not isinstance(summary, dict):
@@ -9736,7 +9785,7 @@ class _TransactionJournalEntry:
     stage_name: str
     original_quarantine: str
     rollback_quarantine: str
-    intended_sha256: str
+    intended_sha256: Optional[str]
     intended_size: int
     intended_mode: int
     intended_mtime_ns: Optional[int]
@@ -10577,6 +10626,77 @@ def _replace_pinned_bytes(
     return (snapshot, quarantine)
 
 
+def _remove_pinned_file(
+    journal: _TransactionJournalEntry,
+) -> _PinnedEntrySnapshot:
+    runtime = journal.runtime
+    pin = runtime.pin
+    plan = runtime.plan
+    original = runtime.snapshot
+    assert original is not None
+    quarantine = journal.original_quarantine
+    if not quarantine:
+        fail(f"transaction remove lacks original quarantine: {plan.path}")
+
+    journal.phase = "ATTEMPT_CLAIM"
+    try:
+        pin.move_entry_noreplace(plan.basename, quarantine)
+    except BaseException as exc:
+        if _preserve_transaction_exception(exc):
+            raise
+        conflict = _TransactionRollbackConflict(
+            f"atomic transaction remove claim failed for {plan.path}: {exc}"
+        )
+        setattr(conflict, "_transaction_publish_conflict", True)
+        raise conflict from exc
+    journal.phase = "CLAIMED"
+    claimed = _read_pinned_entry(
+        pin,
+        quarantine,
+        max(plan.max_bytes, original.size),
+        capture_data=False,
+    )
+    journal.phase = "CLAIM_INSPECTED"
+    journal.claimed_marker = claimed
+    if not _snapshot_matches_marker(
+        claimed,
+        original.identity,
+        original.sha256,
+        original.mode,
+        original.size,
+        original.mtime_ns,
+    ):
+        conflict = _TransactionRollbackConflict(
+            f"atomic transaction remove conflict for {plan.path}: "
+            "claimed target generation did not match preparation"
+        )
+        setattr(conflict, "_transaction_publish_conflict", True)
+        if claimed.sha256 != original.sha256:
+            setattr(conflict, "_expected_sha256", original.sha256)
+            setattr(conflict, "_actual_sha256", claimed.sha256)
+        raise conflict
+    journal.phase = "CLAIM_VERIFIED"
+    journal.phase = "ATTEMPT_REMOVE_SYNC"
+    pin.fsync()
+    journal.phase = "REMOVE_SYNCED"
+    if pin.stat_entry(plan.basename) is not None:
+        raise SafeEditError(
+            f"transaction remove target reappeared before verification: {plan.path}"
+        )
+    journal.committed_marker = claimed
+    journal.mutation = _CommittedMutation(
+        runtime=runtime,
+        committed_identity=claimed.identity,
+        committed_sha256=claimed.sha256,
+        committed_mode=claimed.mode,
+        committed_size=claimed.size,
+        committed_mtime_ns=claimed.mtime_ns,
+        original_quarantine=quarantine,
+    )
+    journal.phase = "COMMITTED"
+    return claimed
+
+
 def _create_pinned_output(
     journal: _TransactionJournalEntry,
 ) -> _PinnedEntrySnapshot:
@@ -10923,7 +11043,34 @@ def _reconcile_transaction_journal(
             journal.uncertain = True
             _journal_record_detail(journal, probe.detail)
 
-    install_possible = phase in {
+    if (
+        plan.action == "remove"
+        and phase in {
+            "CLAIM_VERIFIED",
+            "ATTEMPT_REMOVE_SYNC",
+            "REMOVE_SYNCED",
+            "COMMITTED",
+        }
+        and target.status == "ABSENT"
+    ):
+        marker = journal.claimed_marker or journal.runtime.snapshot
+        if _journal_probe_matches_marker(original_quarantine, marker):
+            assert marker is not None
+            journal.committed_marker = marker
+            journal.mutation = _CommittedMutation(
+                runtime=journal.runtime,
+                committed_identity=marker.identity,
+                committed_sha256=marker.sha256,
+                committed_mode=marker.mode,
+                committed_size=marker.size,
+                committed_mtime_ns=marker.mtime_ns,
+                original_quarantine=journal.original_quarantine,
+            )
+            journal.namespace_changed = True
+            journal.phase = "RECONCILED_COMMITTED"
+            return journal.mutation
+
+    install_possible = plan.action != "remove" and phase in {
         "ATTEMPT_INSTALL",
         "INSTALLED",
         "ATTEMPT_INSTALL_SYNC",
@@ -10998,7 +11145,7 @@ def _reconcile_transaction_journal(
         return journal.mutation
 
     claim_possible = (
-        plan.action == "edit"
+        plan.action in ("edit", "remove")
         and phase in {
             "ATTEMPT_CLAIM",
             "CLAIMED",
@@ -11009,6 +11156,8 @@ def _reconcile_transaction_journal(
             "ATTEMPT_INSTALL_SYNC",
             "INSTALL_SYNCED",
             "TARGET_INSPECTED",
+            "ATTEMPT_REMOVE_SYNC",
+            "REMOVE_SYNCED",
             "COMMITTED",
         }
     )
@@ -11125,6 +11274,61 @@ def _rollback_prepared_mutation(
     if journal is None:
         journal = _new_transaction_journal(runtime)
         journal.mutation = mutation
+    if plan.action == "remove":
+        original = runtime.snapshot
+        assert original is not None
+        original_quarantine = mutation.original_quarantine
+        if not original_quarantine:
+            raise _TransactionRollbackConflict(
+                f"remove rollback lacks original quarantine for {plan.path}"
+            )
+        quarantine_label = _pinned_artifact_label(pin, original_quarantine)
+        try:
+            quarantined = _read_pinned_entry(
+                pin,
+                original_quarantine,
+                max(plan.max_bytes, original.size),
+                capture_data=False,
+                recovery=True,
+            )
+        except BaseException as exc:
+            raise _TransactionRollbackConflict(
+                f"remove rollback could not inspect {quarantine_label}: "
+                f"{_best_effort_exception_text(exc)}"
+            )
+        if not _snapshot_matches_marker(
+            quarantined,
+            original.identity,
+            original.sha256,
+            original.mode,
+            original.size,
+            original.mtime_ns,
+        ):
+            raise _TransactionRollbackConflict(
+                f"remove rollback original generation changed: {quarantine_label}"
+            )
+        if pin.stat_entry(plan.basename, recovery=True) is not None:
+            raise _TransactionRollbackConflict(
+                f"remove rollback preserved external target {target_label}; "
+                f"original retained as {quarantine_label}"
+            )
+        restored, details = _restore_claimed_entry(
+            pin,
+            original_quarantine,
+            plan.basename,
+            original,
+            journal=journal,
+            phase_prefix="ROLLBACK_REMOVE_RESTORE",
+        )
+        if not restored:
+            detail = "; ".join(details) or "restore did not complete"
+            raise _TransactionRollbackConflict(
+                f"remove rollback could not restore {target_label}: {detail}"
+            )
+        journal.phase = "ROLLED_BACK"
+        journal.rolled_back = True
+        return
+
     if plan.action == "create":
         quarantine = journal.rollback_quarantine
         quarantine_label = _pinned_artifact_label(pin, quarantine)
@@ -11483,6 +11687,15 @@ def _rollback_prepared_mutation(
 def _mutation_still_present(
     mutation: _CommittedMutation,
 ) -> Optional[bool]:
+    if mutation.runtime.plan.action == "remove":
+        try:
+            current = mutation.runtime.pin.stat_entry(
+                mutation.runtime.plan.basename,
+                recovery=True,
+            )
+        except BaseException:
+            return None
+        return current is None
     try:
         current = mutation.runtime.pin.stat_entry(
             mutation.runtime.plan.basename,
@@ -11549,7 +11762,7 @@ def _new_transaction_journal(
         stage_name=_new_transaction_stage_name(),
         original_quarantine=(
             _new_transaction_stage_name()
-            if plan.action == "edit"
+            if plan.action in ("edit", "remove")
             else ""
         ),
         rollback_quarantine=_new_transaction_stage_name(),
@@ -11692,7 +11905,22 @@ def commit_prepared_transaction(
                     result = _prepared_file_summary(plan)
                     result["dryRun"] = False
 
-                    if plan.action == "create":
+                    if plan.action == "remove":
+                        journal = _new_transaction_journal(runtime)
+                        journals.append(journal)
+                        snapshot = _remove_pinned_file(journal)
+                        mutation = journal.mutation
+                        if mutation is None:
+                            fail(
+                                "transaction remove returned without a "
+                                f"committed journal marker: {plan.path}"
+                            )
+                        mutations.append(mutation)
+                        _transaction_after_mutation(mutation, file_index)
+                        result["written"] = True
+                        result["removed"] = True
+                        result["removedSha256"] = snapshot.sha256
+                    elif plan.action == "create":
                         journal = _new_transaction_journal(runtime)
                         journals.append(journal)
                         snapshot = _create_pinned_output(journal)
@@ -11760,7 +11988,11 @@ def commit_prepared_transaction(
                             )
                             result["written"] = True
 
-                    result["sha256"] = plan.output_sha256
+                    if plan.action == "remove":
+                        result.pop("sha256", None)
+                        result.pop("resultSha256", None)
+                    else:
+                        result["sha256"] = plan.output_sha256
                     results.append(result)
 
                 for runtime in validated:
@@ -12186,6 +12418,7 @@ def commit_prepared_transaction(
 def run_transaction_payload(
     args: argparse.Namespace,
     payload: Any,
+    trusted_workspace_roots: Any = None,
 ) -> Dict[str, Any]:
     payload = normalize_request_payload(payload, "transaction")
     allowed_options = frozenset(
@@ -12250,6 +12483,10 @@ def run_transaction_payload(
             fail(f"transaction {key} must be a finite non-negative number")
         setattr(args, attribute, value)
 
+    if trusted_workspace_roots is not None:
+        args._trusted_workspace_roots = tuple(trusted_workspace_roots)
+    elif getattr(args, "_trusted_workspace_roots", None) is None:
+        args._trusted_workspace_roots = ()
     args._prepared_transaction = None
     try:
         prepared = prepare_transaction(args, payload)

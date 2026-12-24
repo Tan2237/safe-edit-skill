@@ -218,11 +218,11 @@ class SafeEditMcpInstallerTests(unittest.TestCase):
 
         self.assertEqual(summary["server"]["command"], "safe-edit-mcp")
         self.assertEqual(
-            summary["results"][0]["config"]["mcpServers"]["safe-edit"][
-                "command"
-            ],
-            "safe-edit-mcp",
+            summary["server"]["args"], ["--workspace-root", "."]
         )
+        entry = summary["results"][0]["config"]["mcpServers"]["safe-edit"]
+        self.assertEqual(entry["command"], "safe-edit-mcp")
+        self.assertEqual(entry["args"], ["--workspace-root", "."])
 
     def test_install_json_does_not_echo_unrelated_secrets(self):
         target = self.project / ".mcp.json"

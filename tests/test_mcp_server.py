@@ -98,14 +98,15 @@ def _initialize_params(protocol_version="2025-11-25"):
     }
 
 
-def _tool_call(name, arguments, request_id=1):
+def _tool_call(name, arguments, request_id=1, workspace_roots=None):
     return server.handle_message(
         {
             "jsonrpc": "2.0",
             "id": request_id,
             "method": "tools/call",
             "params": {"name": name, "arguments": arguments},
-        }
+        },
+        workspace_roots=workspace_roots,
     )
 
 
@@ -211,6 +212,420 @@ class SafeEditMcpTests(unittest.TestCase):
                 "safe_edit_stat",
                 "safe_edit_transaction",
             ],
+        )
+        transaction = response["result"]["tools"][-1]
+        self.assertIn("no Skill document is needed", transaction["description"])
+        self.assertIn(
+            "remove",
+            transaction["inputSchema"]["properties"]["files"]["items"][
+                "properties"
+            ]["action"]["enum"],
+        )
+        initialized = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": _initialize_params(),
+            }
+        )
+        self.assertIn(
+            "server-trusted workspace roots",
+            initialized["result"]["instructions"],
+        )
+
+    def test_remove_preview_confirm_evicts_session_hash(self):
+        target = self.root / "remove-me.txt"
+        target.write_bytes(b"alpha\n")
+        expected = server.execute_tool(
+            "safe_edit_stat", {"files": [str(target)]}
+        )["files"][0]["sha256"]
+        arguments = {
+            "dryRun": True,
+            "files": [{"file": str(target), "action": "remove"}],
+        }
+
+        preview = _tool_call(
+            "safe_edit_transaction", arguments, workspace_roots=[self.root]
+        )
+        preview_payload = preview["result"]["structuredContent"]
+        self.assertTrue(preview_payload["dryRun"])
+        self.assertTrue(preview_payload["files"][0]["wouldRemove"])
+        self.assertEqual(target.read_bytes(), b"alpha\n")
+
+        confirmed = _tool_call(
+            "safe_edit_transaction",
+            {"transactionId": preview_payload["transactionId"]},
+            workspace_roots=[self.root],
+        )
+        payload = confirmed["result"]["structuredContent"]
+        removed = payload["files"][0]
+        self.assertTrue(removed["removed"])
+        self.assertEqual(removed["removedSha256"], expected)
+        self.assertNotIn("sha256", removed)
+        self.assertFalse(target.exists())
+        self.assertNotIn(
+            implementation._session_cache_key(str(target)),
+            implementation._SESSION_HASH_CACHE,
+        )
+
+        retry = _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(target), "action": "remove"}]},
+            workspace_roots=[self.root],
+        )
+        self.assertEqual(
+            retry["result"]["structuredContent"]["failureReason"],
+            "hash_guard_required",
+        )
+
+    def test_remove_direct_apply_rejected_and_compact_fields_kept(self):
+        target = self.root / "compact-remove.txt"
+        target.write_bytes(b"alpha\n")
+        expected = hashlib.sha256(b"alpha\n").hexdigest()
+        server.execute_tool(
+            "safe_edit_stat", {"files": [str(target)]}
+        )
+
+        direct = _tool_call(
+            "safe_edit_transaction",
+            {"files": [{"file": str(target), "action": "remove"}]},
+            workspace_roots=[self.root],
+        )
+        self.assertTrue(direct["result"]["isError"])
+        direct_payload = direct["result"]["structuredContent"]
+        self.assertEqual(
+            direct_payload["failureReason"], "remove_preview_required"
+        )
+        self.assertFalse(direct_payload["written"])
+        self.assertEqual(target.read_bytes(), b"alpha\n")
+
+        preview = _tool_call(
+            "safe_edit_transaction",
+            {
+                "dryRun": True,
+                "detail": "compact",
+                "files": [{"file": str(target), "action": "remove"}],
+            },
+            workspace_roots=[self.root],
+        )["result"]["structuredContent"]
+        item = preview["files"][0]
+        self.assertTrue(item["wouldRemove"])
+        self.assertNotIn("removed", item)
+        self.assertNotIn("sha256", item)
+        self.assertNotIn("operations", item)
+
+        compat = implementation._compact_compatibility_preview(
+            {
+                "command": "transaction",
+                "files": [
+                    {
+                        "file": str(target),
+                        "sha256": expected,
+                        "wouldRemove": True,
+                    },
+                    {
+                        "file": "other.txt",
+                        "sha256": expected,
+                        "removed": True,
+                        "removedSha256": expected,
+                    },
+                ],
+            }
+        )
+        self.assertTrue(compat["files"][0]["wouldRemove"])
+        self.assertNotIn("sha256", compat["files"][0])
+        self.assertTrue(compat["files"][1]["removed"])
+        self.assertEqual(compat["files"][1]["removedSha256"], expected)
+        self.assertNotIn("sha256", compat["files"][1])
+
+        confirmed = _tool_call(
+            "safe_edit_transaction",
+            {"transactionId": preview["transactionId"]},
+            workspace_roots=[self.root],
+        )["result"]["structuredContent"]
+        removed = confirmed["files"][0]
+        self.assertTrue(removed["removed"])
+        self.assertEqual(removed["removedSha256"], expected)
+        self.assertNotIn("sha256", removed)
+        self.assertFalse(target.exists())
+
+    def test_remove_roots_reject_filesystem_and_home_but_edits_unaffected(self):
+        home = os.path.realpath(os.path.expanduser("~"))
+        fs_root = str(Path(self.root.anchor).resolve())
+        for bad_root in (home, fs_root):
+            with self.assertRaises(implementation.ToolExecutionError) as ctx:
+                implementation._resolve_workspace_roots([bad_root])
+            self.assertEqual(
+                ctx.exception.reason, "workspace_root_invalid"
+            )
+
+        target = self.root / "edit-under-broad-root.txt"
+        target.write_bytes(b"alpha\n")
+        edited = server.execute_tool(
+            "safe_edit_transaction",
+            {
+                "files": [
+                    {
+                        "file": str(target),
+                        "expectedSha256": hashlib.sha256(
+                            b"alpha\n"
+                        ).hexdigest(),
+                        "operations": [
+                            {
+                                "op": "edit",
+                                "old": "alpha",
+                                "new": "beta",
+                                "expected_count": 1,
+                            }
+                        ],
+                    }
+                ]
+            },
+            workspace_roots=[home, fs_root],
+        )
+        self.assertTrue(edited["files"][0]["written"])
+        self.assertEqual(target.read_bytes(), b"beta\n")
+
+        removed_target = self.root / "blocked-remove.txt"
+        removed_target.write_bytes(b"keep\n")
+        blocked = _tool_call(
+            "safe_edit_transaction",
+            {
+                "dryRun": True,
+                "files": [
+                    {
+                        "file": str(removed_target),
+                        "action": "remove",
+                        "expectedSha256": hashlib.sha256(
+                            b"keep\n"
+                        ).hexdigest(),
+                    }
+                ],
+            },
+            workspace_roots=[home],
+        )
+        self.assertTrue(blocked["result"]["isError"])
+        self.assertEqual(
+            blocked["result"]["structuredContent"]["failureReason"],
+            "workspace_root_invalid",
+        )
+        self.assertTrue(removed_target.exists())
+
+    def test_remove_rejects_outside_root_and_request_root_override(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        target = self.root / "outside.txt"
+        target.write_bytes(b"outside\n")
+        expected = hashlib.sha256(target.read_bytes()).hexdigest()
+        item = {
+            "file": str(target),
+            "action": "remove",
+            "expectedSha256": expected,
+        }
+
+        response = _tool_call(
+            "safe_edit_transaction",
+            {"dryRun": True, "files": [item]},
+            workspace_roots=[workspace],
+        )
+        self.assertIn(
+            "outside workspace root",
+            response["result"]["structuredContent"]["error"]["message"],
+        )
+        self.assertEqual(target.read_bytes(), b"outside\n")
+
+        spoofed = _tool_call(
+            "safe_edit_transaction",
+            {"files": [dict(item, workspaceRoot=str(workspace))]},
+            workspace_roots=[workspace],
+        )
+        self.assertEqual(
+            spoofed["result"]["structuredContent"]["error"]["type"],
+            "validation_error",
+        )
+        self.assertEqual(target.read_bytes(), b"outside\n")
+
+    def test_remove_failure_rolls_back_original(self):
+        target = self.root / "remove-rollback.txt"
+        target.write_bytes(b"alpha\n")
+        expected = hashlib.sha256(target.read_bytes()).hexdigest()
+
+        preview = _tool_call(
+            "safe_edit_transaction",
+            {
+                "dryRun": True,
+                "files": [
+                    {
+                        "file": str(target),
+                        "action": "remove",
+                        "expectedSha256": expected,
+                    }
+                ],
+            },
+            workspace_roots=[self.root],
+        )["result"]["structuredContent"]
+
+        with patch.object(
+            server.core,
+            "_transaction_after_mutation",
+            side_effect=RuntimeError("injected remove failure"),
+        ):
+            response = _tool_call(
+                "safe_edit_transaction",
+                {"transactionId": preview["transactionId"]},
+                workspace_roots=[self.root],
+            )
+
+        payload = response["result"]["structuredContent"]
+        self.assertEqual(target.read_bytes(), b"alpha\n")
+        self.assertFalse(payload["written"])
+        self.assertTrue(payload["rolledBack"])
+        self.assertFalse(payload["partialWrite"])
+
+    def test_remove_rollback_preserves_external_replacement(self):
+        target = self.root / "remove-external.txt"
+        target.write_bytes(b"alpha\n")
+        expected = hashlib.sha256(target.read_bytes()).hexdigest()
+
+        def replace_then_fail(_mutation, _index):
+            target.write_bytes(b"external\n")
+            raise RuntimeError("external replacement")
+
+        preview = _tool_call(
+            "safe_edit_transaction",
+            {
+                "dryRun": True,
+                "files": [
+                    {
+                        "file": str(target),
+                        "action": "remove",
+                        "expectedSha256": expected,
+                    }
+                ],
+            },
+            workspace_roots=[self.root],
+        )["result"]["structuredContent"]
+
+        with patch.object(
+            server.core,
+            "_transaction_after_mutation",
+            side_effect=replace_then_fail,
+        ):
+            response = _tool_call(
+                "safe_edit_transaction",
+                {"transactionId": preview["transactionId"]},
+                workspace_roots=[self.root],
+            )
+
+        payload = response["result"]["structuredContent"]
+        self.assertEqual(target.read_bytes(), b"external\n")
+        self.assertTrue(payload["partialWrite"])
+        self.assertTrue(payload["rollbackConflict"])
+        self.assertFalse(payload["rolledBack"])
+
+    def test_mixed_edit_remove_rollback_restores_all_files(self):
+        edited = self.root / "mixed-edit.txt"
+        removed = self.root / "mixed-remove.txt"
+        edited.write_bytes(b"alpha\n")
+        removed.write_bytes(b"remove\n")
+        expected = server.execute_tool(
+            "safe_edit_stat", {"files": [str(edited), str(removed)]}
+        )["files"]
+
+        def fail_after_remove(_mutation, index):
+            if index == 2:
+                raise RuntimeError("injected mixed failure")
+
+        preview = _tool_call(
+            "safe_edit_transaction",
+            {
+                "dryRun": True,
+                "files": [
+                    {
+                        "file": str(edited),
+                        "expectedSha256": expected[0]["sha256"],
+                        "operations": [
+                            {
+                                "op": "edit",
+                                "old": "alpha",
+                                "new": "beta",
+                                "expected_count": 1,
+                            }
+                        ],
+                    },
+                    {"file": str(removed), "action": "remove"},
+                ],
+            },
+            workspace_roots=[self.root],
+        )["result"]["structuredContent"]
+
+        with patch.object(
+            server.core,
+            "_transaction_after_mutation",
+            side_effect=fail_after_remove,
+        ):
+            response = _tool_call(
+                "safe_edit_transaction",
+                {"transactionId": preview["transactionId"]},
+                workspace_roots=[self.root],
+            )
+
+        payload = response["result"]["structuredContent"]
+        self.assertTrue(payload["rolledBack"])
+        self.assertEqual(edited.read_bytes(), b"alpha\n")
+        self.assertEqual(removed.read_bytes(), b"remove\n")
+
+    def test_remove_json_reprepare_keeps_preview_workspace_roots(self):
+        target = self.root / "remove-cached-request.txt"
+        target.write_bytes(b"alpha\n")
+        expected = hashlib.sha256(target.read_bytes()).hexdigest()
+        arguments = {
+            "dryRun": True,
+            "files": [
+                {
+                    "file": str(target),
+                    "action": "remove",
+                    "expectedSha256": expected,
+                }
+            ],
+        }
+        preview = server.execute_tool(
+            "safe_edit_transaction", arguments, workspace_roots=[self.root]
+        )
+        pending = implementation._PENDING_TRANSACTIONS[
+            preview["transactionId"]
+        ]
+        pending["prepared"] = None
+        pending["argumentsJson"] = implementation._encode_pending_arguments(
+            arguments
+        )
+        other_root = self.root / "other-root"
+        other_root.mkdir()
+
+        confirmed = _tool_call(
+            "safe_edit_transaction",
+            {"transactionId": preview["transactionId"]},
+            workspace_roots=[other_root],
+        )
+
+        self.assertFalse(confirmed["result"].get("isError", False))
+        self.assertFalse(target.exists())
+
+    def test_main_accepts_repeated_workspace_roots(self):
+        other = self.root / "other"
+        other.mkdir()
+        with patch.object(implementation, "serve") as serve_mock:
+            result = server.main(
+                [
+                    "--workspace-root",
+                    str(self.root),
+                    f"--workspace-root={other}",
+                ]
+            )
+        self.assertEqual(result, 0)
+        serve_mock.assert_called_once_with(
+            workspace_roots=[str(self.root), str(other)]
         )
 
     def test_compact_stat_result_keeps_only_editing_guards(self):
@@ -4103,6 +4518,109 @@ class SafeEditMcpTests(unittest.TestCase):
         payload = response["result"]["structuredContent"]
         self.assertEqual(payload["failureReason"], "execution_error")
         self.assertFalse(payload["written"])
+
+    def test_stdio_remove_uses_startup_workspace_root(self):
+        target = self.root / "stdio-remove.txt"
+        target.write_bytes(b"remove\n")
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                str(SERVER_PATH),
+                "--workspace-root",
+                str(self.root),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertIsNotNone(process.stdin)
+        self.assertIsNotNone(process.stdout)
+        self.assertIsNotNone(process.stderr)
+
+        def exchange(message):
+            process.stdin.write(json.dumps(message) + "\n")
+            process.stdin.flush()
+            response_line = process.stdout.readline()
+            if not response_line:
+                self.fail(process.stderr.read())
+            return json.loads(response_line)
+
+        try:
+            exchange(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": _initialize_params(),
+                }
+            )
+            stat = exchange(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "safe_edit_stat",
+                        "arguments": {"files": [str(target)]},
+                    },
+                }
+            )
+            self.assertEqual(
+                stat["result"]["structuredContent"]["files"][0]["sha256"],
+                hashlib.sha256(b"remove\n").hexdigest(),
+            )
+            preview = exchange(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "safe_edit_transaction",
+                        "arguments": {
+                            "dryRun": True,
+                            "files": [
+                                {"file": str(target), "action": "remove"}
+                            ],
+                        },
+                    },
+                }
+            )
+            preview_payload = preview["result"]["structuredContent"]
+            self.assertTrue(preview_payload["files"][0]["wouldRemove"])
+            self.assertTrue(target.exists())
+
+            confirmed = exchange(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "safe_edit_transaction",
+                        "arguments": {
+                            "transactionId": preview_payload["transactionId"]
+                        },
+                    },
+                }
+            )
+            confirmed_payload = confirmed["result"]["structuredContent"]
+            self.assertTrue(confirmed_payload["files"][0]["removed"])
+            self.assertFalse(target.exists())
+        finally:
+            if process.stdin is not None and not process.stdin.closed:
+                process.stdin.close()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+            stderr_output = process.stderr.read()
+            process.stdout.close()
+            process.stderr.close()
+
+        self.assertEqual(process.returncode, 0, stderr_output)
+
 
     def test_success_content_text_contains_structured_json(self):
         summary = {

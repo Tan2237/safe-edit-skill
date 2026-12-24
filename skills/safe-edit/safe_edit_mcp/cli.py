@@ -35,16 +35,6 @@ def mcp_main(argv=None):
         from .doctor import main as doctor_main
 
         return doctor_main(args[1:])
-    if args:
-        print(
-            "usage: safe-edit-mcp [--version] | "
-            "safe-edit-mcp install [options] | "
-            "safe-edit-mcp doctor [options]",
-            file=sys.stderr,
-        )
-        return 2
+    from .server import main
 
-    from .server import serve
-
-    serve()
-    return 0
+    return main(args)

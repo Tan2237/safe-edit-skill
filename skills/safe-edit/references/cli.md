@@ -1,8 +1,8 @@
 # CLI fallback
 
 Read this file before invoking `safe_edit.py`. The hard rules in `SKILL.md`
-still apply. Use these commands only when structured MCP tools are unavailable
-and the cached `editStrategy` is `safe-edit`.
+still apply. When the cached strategy is `safe-edit`, use these commands for
+all edits; `edit-tool` instead permits the host's built-in editing tool.
 
 ## Runtime Script Resolution
 
@@ -51,8 +51,8 @@ Object entries in `stat-many` payloads also accept `read: true` with optional
 `content` window and `readWindow` from the same snapshot (2000 body characters
 per line with original EOL preserved, 250 lines / 16,384 characters per file by
 default, 500 lines / 32,768 characters with explicit ranges, and a shared 49,152
-character budget). CLI `stat-many` returns content but never populates an MCP
-session hash cache.
+character budget). Pass returned hashes explicitly to later CLI calls; separate
+processes do not share hash state.
 
 For an explicitly requested deletion, pass the returned `sha256` and containing
 workspace root to `remove-file`. Never remove a directory or symbolic link.
@@ -179,10 +179,8 @@ python "SAFE_EDIT_SCRIPT" edit --file F --diff-input-base64 B64
 - New requested artifact: `create`; never use it for temporary scripts, patch
   tools, or payload bootstrapping.
 - Exact text: `edit --old X --new Y --expected-count 1`.
-- Function or class body: unique `replace-lines --anchor-pattern`; otherwise
-  locate the range and use `replace-lines --start N --end M`.
-- Structural closing brace: replace the closing line with `"}\nnew_content"`
-  rather than inserting before it.
+- Function or class body: prefer exact `edit` when the full body is known;
+  otherwise use unique `replace-lines --anchor-pattern` or an explicit range.
 - Normal insertion: `insert --line N`, which inserts before line N.
 - File boundaries: `prepend` or `append`.
 - Lines: `delete` or `delete-lines`.
@@ -208,13 +206,14 @@ and outside this hierarchy.
    transactions. Rollback is conflict-safe best effort, not crash atomicity.
 6. Re-read and validate after edits. Direct create/edit uses strict byte/EOF
    comparison; success does not prove semantic correctness.
-7. For previews, confirm an admitted transaction ID instead of resending its
-   payload. Do not split related files into repeated calls or spawn helpers.
+7. Review `--dry-run --diff`, then resend the full request without `--dry-run`;
+   its hash guards are revalidated. Keep related files in one request and do not
+   spawn helpers.
 
 ## Structural Editing Rules
 
-1. `insert --line N` inserts before line N. For `}` boundaries, replace the
-   closing line with `}\nnew_content`.
+1. `insert --line N` inserts before line N. To add inside a closing `}`, replace
+   its line with `new_content\n}`; to add after it, use `}\nnew_content`.
 2. Verify anchor uniqueness; use a more specific anchor or explicit line range
    when it occurs more than once.
 3. A batch whose operations are all absolute line operations (`insert`,

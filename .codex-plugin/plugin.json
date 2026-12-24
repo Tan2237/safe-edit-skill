@@ -1,7 +1,7 @@
 {
   "name": "safe-edit-skill",
-  "version": "1.4.2",
-  "description": "Safe, format-preserving text edits through a structured MCP transport and CLI fallback.",
+  "version": "1.5.0",
+  "description": "Self-contained, format-preserving edits, creates, and guarded removals through structured MCP.",
   "author": {
     "name": "Tan2237",
     "email": "tanyu2237@outlook.com",
@@ -17,12 +17,11 @@
     "encoding",
     "atomic-write"
   ],
-  "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "safe-edit",
     "shortDescription": "Format-preserving structured file edits",
-    "longDescription": "Inspect encodings and line endings, then apply guarded multi-file edits through a persistent structured MCP service for Codex, Claude Code, Cursor, Kimi Code, OpenCode, and VS Code.",
+    "longDescription": "Inspect, edit, create, and remove files through a self-contained persistent MCP service with hash guards, trusted workspace roots, previews, and rollback.",
     "developerName": "Tan2237",
     "category": "Developer Tools",
     "capabilities": [
