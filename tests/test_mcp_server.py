@@ -126,6 +126,12 @@ def _schema_accepts(schema, instance):
         if _schema_accepts(schema["not"], instance):
             return False
     expected_type = schema.get("type")
+    if isinstance(expected_type, list):
+        if not any(
+            _schema_accepts({**schema, "type": item}, instance)
+            for item in expected_type
+        ):
+            return False
     if expected_type == "object" and not isinstance(instance, dict):
         return False
     if expected_type == "array" and not isinstance(instance, list):
@@ -1907,31 +1913,42 @@ class SafeEditMcpTests(unittest.TestCase):
             "files"
         ]["items"]["properties"]["operations"]["items"]
         self.assertEqual(operation_schema["required"], ["op"])
-
-        branches = {
-            branch["properties"]["op"]["const"]: branch
-            for branch in operation_schema["oneOf"]
-        }
-        required = {
-            op: set(branch.get("required", []))
-            for op, branch in branches.items()
-        }
         self.assertEqual(
-            required,
-            {
-                op: set(fields)
-                for op, fields in (
-                    implementation._TRANSACTION_OPERATION_REQUIRED_KEYS.items()
-                )
-            },
+            operation_schema["properties"]["op"]["enum"],
+            [
+                "edit",
+                "regex",
+                "insert",
+                "prepend",
+                "append",
+                "delete",
+                "replace-lines",
+                "delete-lines",
+            ],
         )
-        for op in ("delete-lines", "replace-lines"):
+        for forbidden in ("oneOf", "anyOf", "not", "const", "allOf"):
+            self.assertNotIn(forbidden, operation_schema)
+        description = operation_schema["description"]
+        op_description = operation_schema["properties"]["op"]["description"]
+        for op in implementation._TRANSACTION_OPERATION_REQUIRED_KEYS:
+            self.assertIn(op, op_description)
+            self.assertIn(op, description)
+        self.assertIn("old+new", op_description)
+        self.assertIn("pattern+replacement", op_description)
+        self.assertIn("start+end or anchor_pattern", op_description)
+        self.assertIn("text", op_description)
+        self.assertEqual(
+            set(operation_schema["properties"]),
+            set().union(*implementation._TRANSACTION_OPERATION_KEYS.values()),
+        )
+        for key in ("offset_start", "offset_end"):
             self.assertEqual(
-                branches[op]["anyOf"],
-                [
-                    {"required": ["start", "end"]},
-                    {"required": ["anchor_pattern"]},
-                ],
+                operation_schema["properties"][key]["type"],
+                ["integer", "string"],
+            )
+            self.assertEqual(
+                operation_schema["properties"][key]["pattern"],
+                "^[+-]?\\d+$",
             )
 
     def test_transaction_operation_validation_rejects_unknown_fields(self):
@@ -2083,20 +2100,153 @@ class SafeEditMcpTests(unittest.TestCase):
             for tool in response["result"]["tools"]
             if tool["name"] == "safe_edit_transaction"
         )
-        properties = transaction["inputSchema"]["properties"]
-        batch = next(
-            branch
-            for branch in transaction["inputSchema"]["oneOf"]
-            if branch.get("required") == ["files"]
-        )
-        forbidden = {
-            entry["required"][0] for entry in batch["not"]["anyOf"]
-        }
+        schema = transaction["inputSchema"]
+        properties = schema["properties"]
 
+        self.assertEqual(schema["type"], "object")
+        self.assertFalse(schema["additionalProperties"])
+        self.assertNotIn("required", schema)
+        self.assertEqual(
+            set(properties), set(implementation._TRANSACTION_ARGUMENT_KEYS)
+        )
         self.assertTrue(
             set(implementation._TRANSACTION_FILE_KEYS).isdisjoint(properties)
         )
-        self.assertEqual(forbidden, {"transactionId", "cancelTransactionId"})
+        for key in ("oneOf", "anyOf", "not", "maxProperties", "const"):
+            self.assertNotIn(key, schema)
+        for key in ("files", "transactionId", "cancelTransactionId"):
+            self.assertIn(key, properties["files"]["description"])
+
+    def test_broadcast_schemas_render_safe_flat_json_schema(self):
+        response = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+        tools = response["result"]["tools"]
+        forbidden_keys = {
+            "oneOf",
+            "anyOf",
+            "not",
+            "maxProperties",
+            "const",
+            "allOf",
+            "$ref",
+            "$defs",
+            "definitions",
+        }
+
+        def walk(value, path):
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    self.assertNotIn(
+                        key, forbidden_keys, f"{path}.{key}"
+                    )
+                    walk(child, f"{path}.{key}")
+            elif isinstance(value, list):
+                for index, child in enumerate(value):
+                    walk(child, f"{path}[{index}]")
+
+        def render_depth(schema, current=0):
+            if not isinstance(schema, dict):
+                return current
+            depths = [current]
+            if "items" in schema:
+                depths.append(render_depth(schema["items"], current + 1))
+            for child in (schema.get("properties") or {}).values():
+                depths.append(render_depth(child, current + 1))
+            return max(depths)
+
+        for tool in tools:
+            with self.subTest(tool=tool["name"]):
+                self.assertEqual(tool["inputSchema"]["type"], "object")
+                self.assertFalse(tool["inputSchema"]["additionalProperties"])
+                walk(tool["inputSchema"], tool["name"] + ".inputSchema")
+                self.assertLess(
+                    render_depth(tool["inputSchema"]),
+                    8,
+                    "OpenCode code-mode renderer degrades at depth > 8",
+                )
+
+        transaction_schema = next(
+            tool["inputSchema"]
+            for tool in tools
+            if tool["name"] == "safe_edit_transaction"
+        )
+        properties = transaction_schema["properties"]
+        for key in (
+            "files",
+            "dryRun",
+            "transactionId",
+            "cancelTransactionId",
+            "detail",
+            "maxBytes",
+            "autoMatch",
+            "autoEolMatch",
+            "fuzzy",
+            "fuzzyWorkers",
+            "lockTimeout",
+            "lockStaleSeconds",
+        ):
+            self.assertIn(key, properties)
+        self.assertEqual(
+            properties["fuzzyWorkers"]["type"], ["string", "integer"]
+        )
+        self.assertEqual(properties["fuzzyWorkers"]["pattern"], "^auto$")
+
+        file_schema = properties["files"]["items"]
+        self.assertEqual(file_schema["type"], "object")
+        self.assertEqual(file_schema["required"], ["file"])
+        for key in (
+            "file",
+            "action",
+            "expectedSha256",
+            "operations",
+            "text",
+            "encoding",
+            "lineEnding",
+            "finalNewline",
+        ):
+            self.assertIn(key, file_schema["properties"])
+        operation_schema = file_schema["properties"]["operations"]["items"]
+        self.assertEqual(
+            operation_schema["properties"]["op"]["enum"],
+            [
+                "edit",
+                "regex",
+                "insert",
+                "prepend",
+                "append",
+                "delete",
+                "replace-lines",
+                "delete-lines",
+            ],
+        )
+        for key in (
+            "old",
+            "new",
+            "expected_count",
+            "pattern",
+            "replacement",
+            "text",
+            "line",
+            "start",
+            "end",
+            "anchor_pattern",
+            "offset_start",
+            "offset_end",
+        ):
+            self.assertIn(key, operation_schema["properties"])
+
+        second = server.handle_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        )
+        self.assertEqual(
+            json.dumps(tools, sort_keys=True, separators=(",", ":")),
+            json.dumps(
+                second["result"]["tools"],
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
 
     def test_transaction_item_schema_routes_cross_field_errors_to_server(self):
         response = server.handle_message(
@@ -2269,15 +2419,41 @@ class SafeEditMcpTests(unittest.TestCase):
             {"files": [dict(valid_edit, text=123)]},
             {"files": [{"file": "a.txt", "text": 123}]},
             {"files": [dict(valid_edit, operations=[])]},
-            {"files": [dict(valid_edit, operations=[{"op": "edit", "old": "a"}])]},
             {"files": [dict(valid_edit, action="bogus")]},
             {"files": [dict(valid_edit, lineEnding="bogus")]},
             {"files": [dict(valid_edit, expectedSha256="nothex")]},
-            {"files": [valid_edit], "transactionId": "tx_abc"},
         ]
         for arguments in invalid_payloads:
             with self.subTest(invalid=arguments):
                 self.assertFalse(_schema_accepts(transaction_schema, arguments))
+
+        # Per-op required fields and top-level mutual exclusion stay enforced by
+        # the server even though the flattened schema no longer encodes them.
+        runtime_invalid_payloads = [
+            {
+                "files": [
+                    dict(
+                        valid_edit,
+                        operations=[{"op": "edit", "old": "a"}],
+                    )
+                ]
+            },
+            {"files": [valid_edit], "transactionId": "tx_abc"},
+        ]
+        for arguments in runtime_invalid_payloads:
+            with self.subTest(runtime_invalid=arguments):
+                self.assertTrue(_schema_accepts(transaction_schema, arguments))
+                result = _tool_call(
+                    "safe_edit_transaction", arguments
+                )["result"]
+                self.assertTrue(result["isError"])
+                payload = result["structuredContent"]
+                self.assertEqual(payload["failureReason"], "validation_error")
+                self.assertEqual(payload["error"]["type"], "validation_error")
+                self.assertEqual(
+                    payload["error"]["allowedFields"],
+                    sorted(implementation._TRANSACTION_ARGUMENT_KEYS),
+                )
 
     def test_transaction_item_unknown_fields_route_to_concise_server_error(self):
         response = server.handle_message(
@@ -2327,6 +2503,111 @@ class SafeEditMcpTests(unittest.TestCase):
                 self.assertNotIn(marker_old, text_out)
                 self.assertNotIn(marker_old, json.dumps(payload))
                 self.assertEqual(target.read_bytes(), original)
+
+    def test_validation_error_reports_allowed_fields_and_recovery_hint(self):
+        result = _tool_call(
+            "safe_edit_transaction",
+            {"operations": [{"op": "edit", "old": "a", "new": "b"}]},
+        )["result"]
+        self.assertTrue(result["isError"])
+        payload = result["structuredContent"]
+        error = payload["error"]
+        self.assertEqual(payload["failureReason"], "validation_error")
+        self.assertEqual(error["type"], "validation_error")
+        self.assertIn("unknown field", error["message"])
+        self.assertIn("operations", error["message"])
+        self.assertEqual(
+            error["allowedFields"],
+            sorted(implementation._TRANSACTION_ARGUMENT_KEYS),
+        )
+        self.assertIn("operations belongs inside files[i]", error["hint"])
+        self.assertIn("safe_edit_stat", error["hint"])
+        self.assertIn("allowedFields", result["content"][0]["text"])
+
+        hints = {
+            "paths": "files",
+            "path": "files",
+            "read": "safe_edit_stat",
+            "oldString": "old/new",
+            "newString": "old/new",
+            "kind": "operations",
+            "edits": "operations",
+        }
+        for key, expected in hints.items():
+            with self.subTest(key=key):
+                value = ["x"] if key in ("paths", "edits") else "x"
+                payload = _tool_call(
+                    "safe_edit_transaction", {key: value}
+                )["result"]["structuredContent"]
+                self.assertEqual(payload["failureReason"], "validation_error")
+                self.assertIn(expected, payload["error"]["hint"])
+                self.assertEqual(
+                    payload["error"]["allowedFields"],
+                    sorted(implementation._TRANSACTION_ARGUMENT_KEYS),
+                )
+
+        nested = _tool_call(
+            "safe_edit_transaction",
+            {
+                "files": [
+                    {
+                        "file": "unused.txt",
+                        "expectedSha256": "0" * 64,
+                        "operations": [
+                            {
+                                "op": "edit",
+                                "oldString": "a",
+                                "newString": "b",
+                            }
+                        ],
+                    }
+                ]
+            },
+        )["result"]["structuredContent"]
+        self.assertEqual(nested["failureReason"], "validation_error")
+        self.assertIn("old", nested["error"]["hint"])
+        self.assertIn("new", nested["error"]["hint"])
+        self.assertEqual(
+            nested["error"]["allowedFields"],
+            sorted(implementation._TRANSACTION_ARGUMENT_KEYS),
+        )
+
+        stat_payload = _tool_call(
+            "safe_edit_stat", {"paths": ["unused.txt"]}
+        )["result"]["structuredContent"]
+        self.assertEqual(stat_payload["failureReason"], "validation_error")
+        self.assertIn("files", stat_payload["error"]["hint"])
+        self.assertEqual(
+            stat_payload["error"]["allowedFields"],
+            sorted(implementation._STAT_ARGUMENT_KEYS),
+        )
+
+        missing = _tool_call("safe_edit_transaction", {})["result"][
+            "structuredContent"
+        ]
+        self.assertEqual(missing["failureReason"], "validation_error")
+        self.assertIn("operations", missing["error"]["hint"])
+        self.assertIn("old/new", missing["error"]["hint"])
+        self.assertEqual(
+            missing["error"]["allowedFields"],
+            sorted(implementation._TRANSACTION_ARGUMENT_KEYS),
+        )
+
+        missing_op = _tool_call(
+            "safe_edit_transaction",
+            {
+                "files": [
+                    {
+                        "file": "unused.txt",
+                        "expectedSha256": "0" * 64,
+                        "operations": [{"op": "edit", "old": "a"}],
+                    }
+                ]
+            },
+        )["result"]["structuredContent"]
+        self.assertEqual(missing_op["failureReason"], "validation_error")
+        self.assertIn("old, new", missing_op["error"]["hint"])
+        self.assertIn("oldString", missing_op["error"]["hint"])
 
     def test_transaction_retry_patch_ground_truth_and_loop_termination(self):
         def dry_run(path, op, extra=None):
@@ -2659,9 +2940,9 @@ class SafeEditMcpTests(unittest.TestCase):
             implementation.ARG_TEMPLATES["transaction"].max_bytes,
             implementation.DEFAULT_FILE_BYTES,
         )
-        stat_item_max = stat_files["items"]["oneOf"][1]["properties"][
-            "maxBytes"
-        ]["maximum"]
+        stat_item_max = stat_files["items"]["properties"]["maxBytes"][
+            "maximum"
+        ]
         self.assertEqual(stat_item_max, implementation.MAX_FILE_BYTES)
         operation_schema = transaction_files["items"]["properties"][
             "operations"
@@ -2670,18 +2951,11 @@ class SafeEditMcpTests(unittest.TestCase):
             operation_schema["maxItems"],
             implementation.MAX_OPERATIONS_PER_FILE,
         )
-        branches = transaction_schema["oneOf"]
-        confirmation = next(
-            branch
-            for branch in branches
-            if branch.get("required") == ["transactionId"]
-        )
+        for key in ("oneOf", "anyOf", "not", "maxProperties", "const"):
+            self.assertNotIn(key, transaction_schema)
         self.assertEqual(
-            confirmation,
-            {"required": ["transactionId"], "maxProperties": 1},
-        )
-        self.assertFalse(
-            any(branch.get("required") == ["file"] for branch in branches)
+            set(transaction_schema["properties"]),
+            set(implementation._TRANSACTION_ARGUMENT_KEYS),
         )
         transaction_bytes = json.dumps(
             tools["safe_edit_transaction"], separators=(",", ":")
