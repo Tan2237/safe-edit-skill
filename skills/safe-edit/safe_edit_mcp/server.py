@@ -423,8 +423,19 @@ def _validate_stat_arguments(arguments: Dict[str, Any]) -> None:
     _reject_unknown_keys(arguments, _STAT_ARGUMENT_KEYS, "arguments")
     _validate_detail(arguments)
     files = _require_files(arguments)
+    seen_files: Dict[str, int] = {}
     for index, item in enumerate(files):
         _validate_stat_file(item, index)
+        file_value = item if isinstance(item, str) else item["file"]
+        identity = os.path.normcase(os.path.abspath(file_value))
+        if identity in seen_files:
+            first_index = seen_files[identity]
+            raise ToolInputError(
+                f"files[{index}].file is a duplicate of files[{first_index}].file "
+                f"({file_value}); pass one entry per file (merge windows into one "
+                "range or issue separate stat calls)"
+            )
+        seen_files[identity] = index
     _require_non_empty_string(arguments, "encoding", "arguments")
     _validate_positive_integer(
         arguments, "maxBytes", "arguments", MAX_FILE_BYTES
@@ -2286,7 +2297,14 @@ TRANSACTION_OPERATION_SCHEMA = {
         },
         "old": {"type": "string"},
         "new": {"type": "string"},
-        "expected_count": {"type": "integer", "minimum": 0},
+        "expected_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": (
+                "Expected occurrence count; allowed only on edit and regex "
+                "operations, never on line/insert operations."
+            ),
+        },
         "context_before": {"type": "string"},
         "context_after": {"type": "string"},
         "first": {"type": "boolean"},
@@ -2373,7 +2391,11 @@ TRANSACTION_ITEM_SCHEMA = {
     "description": (
         "Edit an existing file with operations and optional expectedSha256 "
         "(omitted hash uses the session stat/write cache), or create a new "
-        "file with text, encoding, and lineEnding."
+        "file with text, encoding, and lineEnding. Edit items must not set "
+        "text; create items must not set operations, expectedSha256, "
+        "forceWrite, inputEncoding, or followSymlink. Unknown keys and "
+        "cross-field combinations are rejected by the server without "
+        "echoing arguments."
     ),
     "properties": {
         "file": {"type": "string", "minLength": 1},
@@ -2391,8 +2413,12 @@ TRANSACTION_ITEM_SCHEMA = {
             "minItems": 1,
             "maxItems": MAX_OPERATIONS_PER_FILE,
             "items": TRANSACTION_OPERATION_SCHEMA,
+            "description": "Operations for edit; never pass together with text.",
         },
-        "text": {"type": "string"},
+        "text": {
+            "type": "string",
+            "description": "Content for create; never pass together with operations.",
+        },
         "encoding": {
             "type": "string",
             "minLength": 1,
@@ -2404,7 +2430,10 @@ TRANSACTION_ITEM_SCHEMA = {
         "inputEncoding": {
             "type": "string",
             "minLength": 1,
-            "description": "Source decoding override for an existing file.",
+            "description": (
+                "Source decoding override for an existing file; not allowed "
+                "for create."
+            ),
         },
         "lineEnding": {
             "type": "string",
@@ -2415,9 +2444,19 @@ TRANSACTION_ITEM_SCHEMA = {
             "enum": ["preserve", "ensure", "strip"],
         },
         "trimTrailingWhitespace": {"type": "boolean"},
-        "forceWrite": {"type": "boolean"},
+        "forceWrite": {
+            "type": "boolean",
+            "description": (
+                "Force write even when unchanged (edit only; not for create)."
+            ),
+        },
         "allowNul": {"type": "boolean"},
-        "followSymlink": {"type": "boolean"},
+        "followSymlink": {
+            "type": "boolean",
+            "description": (
+                "Follow target symlink (edit only; not allowed for create)."
+            ),
+        },
         "diff": {
             "type": "boolean",
             "description": (
@@ -2426,37 +2465,6 @@ TRANSACTION_ITEM_SCHEMA = {
         },
     },
     "required": ["file"],
-    "oneOf": [
-        {
-            "required": ["text", "encoding", "lineEnding"],
-            "properties": {
-                "action": {"enum": ["create"]},
-                "encoding": {
-                    "type": "string",
-                    "minLength": 1,
-                    "not": {"const": "preserve"},
-                },
-                "lineEnding": {"enum": ["lf", "crlf", "cr"]},
-            },
-            "not": {
-                "anyOf": [
-                    {"required": ["operations"]},
-                    {"required": ["expectedSha256"]},
-                    {"required": ["forceWrite"]},
-                    {"required": ["inputEncoding"]},
-                    {"required": ["followSymlink"]},
-                ]
-            },
-        },
-        {
-            "required": ["operations"],
-            "properties": {
-                "action": {"enum": ["edit", "batch"]}
-            },
-            "not": {"required": ["text"]},
-        },
-    ],
-    "additionalProperties": False,
 }
 
 RESPONSE_DETAIL_SCHEMA = {
@@ -2498,9 +2506,11 @@ TOOLS = [
         "name": "safe_edit_stat",
         "title": "Inspect files for safe editing",
         "description": (
-            "Inspect one or more files in a single call. Returns encoding, "
-            "line endings, editStrategy, and SHA-256 guards for transactions. "
-            "Set read: true on object entries to also return a bounded content "
+            "Inspect one or more files in a single call (one entry per file; "
+            "duplicate files are rejected with validation_error — merge windows "
+            "into one range or call stat separately). Returns encoding, line "
+            "endings, editStrategy, and SHA-256 guards for transactions. Set "
+            "read: true on object entries to also return a bounded content "
             "window from the same snapshot plus readWindow metadata (raw EOL, "
             "no line-number prefixes)."
         ),
@@ -2512,6 +2522,11 @@ TOOLS = [
                     "minItems": 1,
                     "maxItems": MAX_FILES,
                     "items": FILE_ITEM_SCHEMA,
+                    "description": (
+                        "Files to inspect; pass one entry per file (no duplicate "
+                        "paths). For disjoint windows of one file, merge into "
+                        "one range or make separate stat calls."
+                    ),
                 },
                 "encoding": {"type": "string", "default": "auto"},
                 "detail": RESPONSE_DETAIL_SCHEMA,

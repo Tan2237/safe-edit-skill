@@ -222,6 +222,11 @@ _DIAGNOSTIC_ATTRS = (
     "_file_already_exists",
     "_file_not_found",
     "_diagnostic_closest_match",
+    "_diagnostic_newline",
+    "_diagnostic_buffer_text",
+    "_diagnostic_default_context_before",
+    "_diagnostic_default_context_after",
+    "_diagnostic_auto_match_exhausted",
     "_diagnostic_dry_run",
     "_diagnostic_error_type",
     "_diagnostic_failure_stage",
@@ -391,57 +396,6 @@ def classify_error_type(message: str) -> str:
     return "unknown"
 
 
-def _diagnose_root_cause(old: str, fragment: str, similarity: float) -> str:
-    """Determine the root cause of match failure based on closest match.
-
-    Args:
-        old: The expected text that wasn't found
-        fragment: The closest matching fragment from the file
-        similarity: Similarity score (0.0-1.0)
-
-    Returns:
-        Root cause string: indentation_difference, line_ending_difference,
-        whitespace_difference, content_not_found, or similar_content_exists
-    """
-    if not fragment or similarity < 0.3:
-        return "content_not_found"
-
-    old_lines = old.splitlines()
-    frag_lines = fragment.splitlines()
-
-    # Check indentation differences (most common case)
-    for ol, fl in zip(old_lines[:3], frag_lines[:3]):
-        old_indent = len(ol) - len(ol.lstrip())
-        frag_indent = len(fl) - len(fl.lstrip())
-        old_has_tab = '\t' in ol[:old_indent] if old_indent > 0 else False
-        frag_has_tab = '\t' in fl[:frag_indent] if frag_indent > 0 else False
-
-        # Tab vs spaces difference
-        if old_has_tab != frag_has_tab and old_indent > 0 and frag_indent > 0:
-            return "indentation_difference"
-        # Indent count difference
-        if old_indent != frag_indent:
-            return "indentation_difference"
-
-    # Check line ending differences
-    old_has_crlf = '\r\n' in old
-    frag_has_crlf = '\r\n' in fragment
-    if old_has_crlf != frag_has_crlf:
-        return "line_ending_difference"
-
-    # Check general whitespace differences
-    old_normalized = re.sub(r'\s+', ' ', old)
-    frag_normalized = re.sub(r'\s+', ' ', fragment)
-    if old_normalized == frag_normalized:
-        return "whitespace_difference"
-
-    # Similar but not categorized above - may be stale context
-    if similarity >= SIMILAR_CONTENT_THRESHOLD:
-        return "similar_content_exists"
-
-    return "content_not_found"
-
-
 # Whitespace-related causes that can be fixed by retry with flags
 WHITESPACE_CAUSES = frozenset([
     "indentation_difference",
@@ -450,7 +404,7 @@ WHITESPACE_CAUSES = frozenset([
 ])
 
 # Threshold for detecting "similar content exists" (likely stale context)
-# Below this: content_not_found (USER_INPUT)
+# Below this: content_not_found (RE_READ_REQUIRED)
 # Above this: similar_content_exists (RE_READ_REQUIRED)
 SIMILAR_CONTENT_THRESHOLD = 0.70
 
@@ -460,14 +414,14 @@ def _determine_failure_class(root_cause: str, error_type: str, similarity: Optio
 
     Returns:
         (failureClass, actionType) tuple where:
-        - failureClass: RETRYABLE, RE_READ_REQUIRED, USER_INPUT, or FATAL
-        - actionType: "retry", "re_read_file", "ask_user", or "stop"
+        - failureClass: RETRYABLE, RE_READ_REQUIRED, or FATAL
+        - actionType: "retry", "re_read_file", or "stop"
 
     Logic:
     - WHITESPACE_CAUSES → RETRYABLE + retry
     - multiple_matches → RE_READ_REQUIRED + re_read_file
     - similar_content_exists → RE_READ_REQUIRED + re_read_file
-    - content_not_found → USER_INPUT + ask_user
+    - content_not_found → RE_READ_REQUIRED + re_read_file
     """
     # Multiple matches from match_ambiguous error
     if error_type == "match_ambiguous":
@@ -485,9 +439,9 @@ def _determine_failure_class(root_cause: str, error_type: str, similarity: Optio
     if root_cause == "similar_content_exists":
         return ("RE_READ_REQUIRED", "re_read_file")
 
-    # Content not found at all
+    # Content not found: re-read or compare fragment rather than asking user
     if root_cause == "content_not_found":
-        return ("USER_INPUT", "ask_user")
+        return ("RE_READ_REQUIRED", "re_read_file")
 
     # Unknown/fatal
     return ("FATAL", "stop")
@@ -497,7 +451,7 @@ def _build_recommended_action(action_type: str, confidence: float) -> Dict[str, 
     """Build recommendedAction object.
 
     Args:
-        action_type: "retry", "re_read_file", "ask_user", or "stop"
+        action_type: "retry", "re_read_file", or "stop"
         confidence: 0.0-1.0 confidence in the recommended ACTION (not root cause).
 
     Returns:
@@ -549,12 +503,84 @@ _CONFIDENCE_SCORES = {
 }
 
 
+def _retry_patch_matches_operation(
+    text: str,
+    root_cause: str,
+    operation: Optional[Dict[str, Any]],
+    old: str,
+    newline: Optional[str],
+    context_before: Optional[str] = None,
+    context_after: Optional[str] = None,
+) -> bool:
+    """Verify the proposed relaxed retry against full target, context, and count."""
+    if operation is not None:
+        op_name = str(
+            operation.get("op") or operation.get("command") or ""
+        ).replace("_", "-")
+        if op_name != "edit" or not isinstance(operation.get("old"), str):
+            return False
+        probe_op = dict(operation)
+    else:
+        probe_op = {"op": "edit", "old": old, "new": old + "\n"}
+
+    if "new" not in probe_op or probe_op["new"] is None:
+        probe_op["new"] = ""
+    newline_value = newline or line_sep(detect_line_ending(text)[0])
+    context_before = probe_op.get("context_before", context_before)
+    context_after = probe_op.get("context_after", context_after)
+
+    try:
+        if root_cause == "line_ending_difference":
+            if not _operation_needs_eol_compat(
+                probe_op, newline_value, context_before, context_after
+            ):
+                return False
+            _updated, changed, _op, _strategy = apply_operation(
+                text,
+                probe_op,
+                newline_value,
+                False,
+                False,
+                True,
+                False,
+                auto_match=False,
+                fuzzy=False,
+                context_before=context_before,
+                context_after=context_after,
+                fuzzy_workers=1,
+            )
+        else:
+            _updated, changed, _op, _strategy = apply_operation(
+                text,
+                probe_op,
+                newline_value,
+                False,
+                False,
+                False,
+                False,
+                auto_match=True,
+                fuzzy=False,
+                context_before=context_before,
+                context_after=context_after,
+                fuzzy_workers=1,
+            )
+    except SafeEditError:
+        return False
+    return changed >= 1
+
+
 def analyze_match_failure(
     old: str,
     text: str,
     error_type: str = "match_not_found",
     *,
     closest_match: Any = _FUZZY_MATCH_UNSET,
+    operation: Optional[Dict[str, Any]] = None,
+    newline: Optional[str] = None,
+    retry_text: Optional[str] = None,
+    auto_match_exhausted: bool = False,
+    context_before: Optional[str] = None,
+    context_after: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Analyze why a match failed and return structured recovery info.
 
@@ -562,17 +588,23 @@ def analyze_match_failure(
     match, diagnoses the root cause, and recommends recovery strategy.
 
     Args:
-        old: The expected text that wasn't found
+        old: The expected text that wasn't found (full target, not display-truncated)
         text: The actual file content
         error_type: The classified error type
+        operation: Optional full operation for ground-truth retry verification
+        newline: Optional file newline sequence for context/EOL simulation
+        retry_text: Optional buffer text on which old actually failed (defaults to text)
+        auto_match_exhausted: True when autoMatch already failed on this target
+        context_before: Optional transaction-level default context_before fallback
+        context_after: Optional transaction-level default context_after fallback
 
     Returns:
         {
-            "failureClass": "RETRYABLE" | "RE_READ_REQUIRED" | "USER_INPUT" | "FATAL",
+            "failureClass": "RETRYABLE" | "RE_READ_REQUIRED" | "FATAL",
             "rootCause": str,
             "closestMatch": {...} | None,
             "recommendedAction": {"type": str, "confidence": float},
-            "retryStrategy": {...} | None  # only for RETRYABLE
+            "retryStrategy": {...} | None  # only for verified RETRYABLE
         }
     """
     result: Dict[str, Any] = {
@@ -603,7 +635,16 @@ def analyze_match_failure(
     # the relevant boundaries. This avoids treating every single-line target
     # in a CRLF file as an EOL mismatch and recognizes prose line reflow as a
     # retryable whitespace difference.
-    if old not in text:
+    can_suggest_relaxation = (
+        not auto_match_exhausted
+        and (
+            operation is None
+            or str(
+                operation.get("op") or operation.get("command") or ""
+            ).replace("_", "-") == "edit"
+        )
+    )
+    if can_suggest_relaxation and old not in text and old.strip():
         root_cause: Optional[str] = None
         normalized_position = -1
         indent_position = -1
@@ -629,7 +670,12 @@ def analyze_match_failure(
             if whitespace_span is not None:
                 root_cause = "whitespace_difference"
 
-        if root_cause is not None:
+        simulation_text = text if retry_text is None else retry_text
+        if root_cause is not None and _retry_patch_matches_operation(
+            simulation_text, root_cause, operation, old, newline,
+            context_before=context_before,
+            context_after=context_after,
+        ):
             failure_class, action_type = _determine_failure_class(
                 root_cause,
                 error_type,
@@ -681,10 +727,15 @@ def analyze_match_failure(
     similarity = 0.0
 
     if closest_match is None:
-        result["failureClass"] = "USER_INPUT"
+        failure_class, action_type = _determine_failure_class(
+            "content_not_found", error_type
+        )
+        result["failureClass"] = failure_class
         result["rootCause"] = "content_not_found"
-        confidence = _CONFIDENCE_SCORES.get("content_not_found", 0.70)
-        result["recommendedAction"] = _build_recommended_action("ask_user", confidence)
+        result["recommendedAction"] = _build_recommended_action(
+            action_type,
+            _CONFIDENCE_SCORES.get("content_not_found", 0.70),
+        )
         return result
 
     if isinstance(closest_match, FuzzyMatch):
@@ -696,15 +747,25 @@ def analyze_match_failure(
     # Diagnose at character level after fuzzy boundary normalization.
     similarity = _fuzzy_diagnostic_similarity(old, fragment)
 
-    # Build closestMatch info
-    result["closestMatch"] = {
+    # Build closestMatch info with bounded source context for local correction
+    fragment_text = str(fragment)
+    closest_match_info: Dict[str, Any] = {
         "line": line_num,
         "similarity": round(similarity, 2),
+        "fragment": fragment_text[:_DIAGNOSTIC_FRAGMENT_MAX_CHARS],
     }
+    if len(fragment_text) > _DIAGNOSTIC_FRAGMENT_MAX_CHARS:
+        closest_match_info["fragmentTruncated"] = True
+    result["closestMatch"] = closest_match_info
 
-    # Diagnose remaining approximate-content failures. Deterministic EOL
-    # and general-whitespace matches were handled above.
-    root_cause = _diagnose_root_cause(old, fragment, similarity)
+    # Deterministic relaxations either failed or did not pass ground-truth retry
+    # verification (full target/context/count) above, so never blame pure
+    # whitespace or suggest autoMatch here.
+    root_cause = (
+        "similar_content_exists"
+        if similarity >= SIMILAR_CONTENT_THRESHOLD
+        else "content_not_found"
+    )
     result["rootCause"] = root_cause
 
     # Determine failure class and action type
@@ -758,11 +819,11 @@ def build_error_payload(
     """Build a structured error object for CLI and MCP callers.
 
     When old and text are provided for match errors, provides:
-    - failureClass: RETRYABLE / RE_READ_REQUIRED / USER_INPUT / FATAL
+    - failureClass: RETRYABLE / RE_READ_REQUIRED / FATAL
     - rootCause: specific reason for failure
-    - closestMatch: nearest similar content location
+    - closestMatch: nearest location, similarity, and bounded fragment (non-retry)
     - recommendedAction: {"type": str, "confidence": float}
-    - retryStrategy: recommended flags (only for RETRYABLE)
+    - retryStrategy: verified transaction retry patch (only for RETRYABLE)
 
     When lock_info is provided for lock errors, provides:
     - targetFile: filename (relative, not absolute path)
@@ -832,9 +893,11 @@ def build_error_payload(
     ):
         old = diagnostic_context_value
     elif not old and isinstance(diagnostic_operation, dict):
-        old, _target_truncated = _diagnostic_target_fragment(
-            diagnostic_operation
-        )
+        for target_key in ("old", "pattern", "anchor_pattern"):
+            target_value = diagnostic_operation.get(target_key)
+            if target_value is not None:
+                old = str(target_value)
+                break
     if not text and isinstance(diagnostic_text, str):
         text = diagnostic_text
 
@@ -956,7 +1019,7 @@ def build_error_payload(
 
     # Structured recovery info for match-related errors
     if error_type in ("match_not_found", "match_ambiguous", "match_count_mismatch"):
-        if old and text:
+        if old and isinstance(text, str):
             analysis = analyze_match_failure(
                 old,
                 text,
@@ -965,6 +1028,18 @@ def build_error_payload(
                     exc,
                     "_diagnostic_closest_match",
                     _FUZZY_MATCH_UNSET,
+                ),
+                operation=(
+                    diagnostic_operation
+                    if isinstance(diagnostic_operation, dict)
+                    else None
+                ),
+                newline=getattr(exc, "_diagnostic_newline", None),
+                retry_text=getattr(exc, "_diagnostic_buffer_text", None),
+                context_before=getattr(exc, "_diagnostic_default_context_before", None),
+                context_after=getattr(exc, "_diagnostic_default_context_after", None),
+                auto_match_exhausted=bool(
+                    getattr(exc, "_diagnostic_auto_match_exhausted", False)
                 ),
             )
             failure_class = analysis["failureClass"]
@@ -3170,6 +3245,7 @@ def apply_literal_edit_cascade(
             )
             message += f"\n\n{explanation}"
         exc = _match_not_found_error(message, False, old, text)
+        setattr(exc, "_diagnostic_auto_match_exhausted", True)
         if closest_match is not _FUZZY_MATCH_UNSET:
             setattr(
                 exc,
@@ -5107,6 +5183,7 @@ def apply_operations(
                             auto_eol_applied = True
                 buffer.set_text(updated)
         except SafeEditError as exc:
+            setattr(exc, "_diagnostic_buffer_text", buffer.as_text())
             setattr(exc, "_diagnostic_operation_index", index)
             setattr(exc, "_diagnostic_operation", operation)
             setattr(
@@ -12728,6 +12805,11 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             )
         except SafeEditError as exc:
             setattr(exc, "_diagnostic_text", text)
+            setattr(exc, "_diagnostic_newline", newline)
+            setattr(exc, "_diagnostic_default_context_before", context_before)
+            setattr(exc, "_diagnostic_default_context_after", context_after)
+            if not hasattr(exc, "_diagnostic_buffer_text"):
+                setattr(exc, "_diagnostic_buffer_text", text)
             setattr(exc, "_diagnostic_file", str(path))
             setattr(exc, "_diagnostic_command", args.command)
             setattr(

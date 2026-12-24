@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -106,6 +107,80 @@ def _tool_call(name, arguments, request_id=1):
             "params": {"name": name, "arguments": arguments},
         }
     )
+
+
+def _schema_accepts(schema, instance):
+    if not isinstance(schema, dict):
+        return True
+    if "oneOf" in schema:
+        matches = sum(
+            1 for branch in schema["oneOf"] if _schema_accepts(branch, instance)
+        )
+        if matches != 1:
+            return False
+    if "anyOf" in schema:
+        if not any(_schema_accepts(branch, instance) for branch in schema["anyOf"]):
+            return False
+    if "not" in schema:
+        if _schema_accepts(schema["not"], instance):
+            return False
+    expected_type = schema.get("type")
+    if expected_type == "object" and not isinstance(instance, dict):
+        return False
+    if expected_type == "array" and not isinstance(instance, list):
+        return False
+    if expected_type == "string" and not isinstance(instance, str):
+        return False
+    if expected_type == "boolean" and not isinstance(instance, bool):
+        return False
+    if expected_type == "integer" and (
+        isinstance(instance, bool) or not isinstance(instance, int)
+    ):
+        return False
+    if expected_type == "number" and (
+        isinstance(instance, bool) or not isinstance(instance, (int, float))
+    ):
+        return False
+    if "enum" in schema and instance not in schema["enum"]:
+        return False
+    if "const" in schema and instance != schema["const"]:
+        return False
+    if isinstance(instance, dict):
+        for key in schema.get("required", ()):
+            if key not in instance:
+                return False
+        if "maxProperties" in schema and len(instance) > schema["maxProperties"]:
+            return False
+        properties = schema.get("properties", {})
+        additional = schema.get("additionalProperties", True)
+        for key, value in instance.items():
+            if key in properties:
+                if not _schema_accepts(properties[key], value):
+                    return False
+            elif additional is False:
+                return False
+            elif isinstance(additional, dict) and not _schema_accepts(additional, value):
+                return False
+    if isinstance(instance, list):
+        if "minItems" in schema and len(instance) < schema["minItems"]:
+            return False
+        if "maxItems" in schema and len(instance) > schema["maxItems"]:
+            return False
+        if "items" in schema:
+            for item in instance:
+                if not _schema_accepts(schema["items"], item):
+                    return False
+    if isinstance(instance, str):
+        if "minLength" in schema and len(instance) < schema["minLength"]:
+            return False
+        if "pattern" in schema and re.search(schema["pattern"], instance) is None:
+            return False
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if "minimum" in schema and instance < schema["minimum"]:
+            return False
+        if "maximum" in schema and instance > schema["maximum"]:
+            return False
+    return True
 
 
 class SafeEditMcpTests(unittest.TestCase):
@@ -1608,6 +1683,531 @@ class SafeEditMcpTests(unittest.TestCase):
         )
         self.assertEqual(forbidden, {"transactionId", "cancelTransactionId"})
 
+    def test_transaction_item_schema_routes_cross_field_errors_to_server(self):
+        response = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+        transaction_schema = next(
+            tool["inputSchema"]
+            for tool in response["result"]["tools"]
+            if tool["name"] == "safe_edit_transaction"
+        )
+        target = self.root / "cross-field.txt"
+        original = b"alpha\n"
+        target.write_bytes(original)
+        sha = server.execute_tool(
+            "safe_edit_stat", {"files": [str(target)]}
+        )["files"][0]["sha256"]
+        marker_old = "SESSION_MARKER_OLD_" + ("x" * 600)
+
+        cases = [
+            (
+                {
+                    "detail": "compact",
+                    "files": [{
+                        "file": str(target),
+                        "expectedSha256": sha,
+                        "text": "",
+                        "operations": [{
+                            "op": "edit",
+                            "old": marker_old,
+                            "new": "replacement",
+                            "expected_count": 1,
+                        }],
+                    }],
+                },
+                "files[0] must not mix text and operations",
+            ),
+            (
+                {
+                    "detail": "compact",
+                    "files": [{
+                        "file": str(target),
+                        "action": "edit",
+                        "text": marker_old,
+                    }],
+                },
+                "files[0].text is not allowed for edit",
+            ),
+            (
+                {
+                    "detail": "compact",
+                    "files": [{
+                        "file": str(self.root / "missing-encoding.txt"),
+                        "action": "create",
+                        "text": "new\n",
+                        "lineEnding": "lf",
+                    }],
+                },
+                "files[0].encoding is required",
+            ),
+            (
+                {
+                    "detail": "compact",
+                    "files": [{
+                        "file": str(self.root / "preserve-encoding.txt"),
+                        "action": "create",
+                        "text": "new\n",
+                        "encoding": "preserve",
+                        "lineEnding": "lf",
+                    }],
+                },
+                "files[0].encoding must be explicit for create",
+            ),
+            (
+                {
+                    "detail": "compact",
+                    "files": [{
+                        "file": str(self.root / "preserve-eol.txt"),
+                        "action": "create",
+                        "text": "new\n",
+                        "encoding": "utf-8",
+                        "lineEnding": "preserve",
+                    }],
+                },
+                "files[0].lineEnding must be lf, crlf, or cr for create",
+            ),
+            (
+                {
+                    "detail": "compact",
+                    "files": [{
+                        "file": str(self.root / "create-with-hash.txt"),
+                        "action": "create",
+                        "text": marker_old,
+                        "encoding": "utf-8",
+                        "lineEnding": "lf",
+                        "expectedSha256": sha,
+                    }],
+                },
+                "files[0].expectedSha256 is not allowed for create",
+            ),
+        ]
+
+        for arguments, expected_message in cases:
+            with self.subTest(message=expected_message):
+                self.assertTrue(_schema_accepts(transaction_schema, arguments))
+                result = _tool_call(
+                    "safe_edit_transaction", arguments
+                )["result"]
+                self.assertTrue(result["isError"])
+                payload = result["structuredContent"]
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["failureReason"], "validation_error")
+                self.assertEqual(
+                    payload["error"]["message"], expected_message
+                )
+                self.assertFalse(payload["written"])
+                text_out = result["content"][0]["text"]
+                self.assertNotIn("Received arguments", text_out)
+                self.assertNotIn(marker_old, text_out)
+                self.assertNotIn(marker_old, json.dumps(payload))
+                self.assertEqual(target.read_bytes(), original)
+
+    def test_transaction_item_schema_still_enforces_types_and_keys(self):
+        response = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+        transaction_schema = next(
+            tool["inputSchema"]
+            for tool in response["result"]["tools"]
+            if tool["name"] == "safe_edit_transaction"
+        )
+        valid_edit = {
+            "file": "existing.txt",
+            "expectedSha256": "a" * 64,
+            "operations": [{
+                "op": "edit",
+                "old": "alpha",
+                "new": "beta",
+                "expected_count": 1,
+            }],
+        }
+        valid_payloads = [
+            {"files": [valid_edit]},
+            {
+                "files": [{
+                    "file": "new.txt",
+                    "action": "create",
+                    "text": "hello\n",
+                    "encoding": "utf-8",
+                    "lineEnding": "lf",
+                }]
+            },
+            {
+                "files": [{
+                    "file": "inferred-create.txt",
+                    "text": "hello\n",
+                    "encoding": "utf-8",
+                    "lineEnding": "lf",
+                }]
+            },
+            {"transactionId": "tx_abc"},
+            {"cancelTransactionId": "tx_abc"},
+        ]
+        for arguments in valid_payloads:
+            with self.subTest(valid=arguments):
+                self.assertTrue(_schema_accepts(transaction_schema, arguments))
+
+        invalid_payloads = [
+            {"files": [{"operations": valid_edit["operations"]}]},
+            {"files": [dict(valid_edit, file="")]},
+            {"files": [dict(valid_edit, text=123)]},
+            {"files": [{"file": "a.txt", "text": 123}]},
+            {"files": [dict(valid_edit, operations=[])]},
+            {"files": [dict(valid_edit, operations=[{"op": "edit", "old": "a"}])]},
+            {"files": [dict(valid_edit, action="bogus")]},
+            {"files": [dict(valid_edit, lineEnding="bogus")]},
+            {"files": [dict(valid_edit, expectedSha256="nothex")]},
+            {"files": [valid_edit], "transactionId": "tx_abc"},
+        ]
+        for arguments in invalid_payloads:
+            with self.subTest(invalid=arguments):
+                self.assertFalse(_schema_accepts(transaction_schema, arguments))
+
+    def test_transaction_item_unknown_fields_route_to_concise_server_error(self):
+        response = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+        transaction_schema = next(
+            tool["inputSchema"]
+            for tool in response["result"]["tools"]
+            if tool["name"] == "safe_edit_transaction"
+        )
+        target = self.root / "misplaced-item-field.txt"
+        original = b"alpha beta\n"
+        target.write_bytes(original)
+        sha = server.execute_tool(
+            "safe_edit_stat", {"files": [str(target)]}
+        )["files"][0]["sha256"]
+        marker_old = "MISPLACED_MARKER_" + ("y" * 12000)
+
+        for field in ("expected_count", "old_string"):
+            value = 1 if field == "expected_count" else "alpha"
+            item = {
+                "file": str(target),
+                "expectedSha256": sha,
+                field: value,
+                "operations": [{
+                    "op": "edit",
+                    "old": marker_old,
+                    "new": "z",
+                    "expected_count": 1,
+                }],
+            }
+            arguments = {"dryRun": True, "detail": "compact", "files": [item]}
+            with self.subTest(field=field):
+                self.assertTrue(_schema_accepts(transaction_schema, arguments))
+                result = _tool_call("safe_edit_transaction", arguments)["result"]
+                self.assertTrue(result["isError"])
+                payload = result["structuredContent"]
+                self.assertEqual(payload["failureReason"], "validation_error")
+                self.assertEqual(payload["error"]["type"], "validation_error")
+                message = payload["error"]["message"]
+                self.assertIn("files[0]", message)
+                self.assertIn(field, message)
+                self.assertIn("unknown field", message)
+                text_out = result["content"][0]["text"]
+                self.assertLess(len(text_out), 1500)
+                self.assertNotIn("Received arguments", text_out)
+                self.assertNotIn(marker_old, text_out)
+                self.assertNotIn(marker_old, json.dumps(payload))
+                self.assertEqual(target.read_bytes(), original)
+
+    def test_transaction_retry_patch_ground_truth_and_loop_termination(self):
+        def dry_run(path, op, extra=None):
+            sha = server.execute_tool(
+                "safe_edit_stat", {"files": [str(path)]}
+            )["files"][0]["sha256"]
+            arguments = {
+                "dryRun": True,
+                "detail": "compact",
+                "files": [{
+                    "file": str(path),
+                    "expectedSha256": sha,
+                    "operations": [op],
+                }],
+            }
+            if extra:
+                arguments.update(extra)
+            result = _tool_call("safe_edit_transaction", arguments)["result"]
+            return arguments, result
+
+        p1 = self.root / "ctx-loop.txt"
+        original1 = b"START\n    foo\n    bar\nEND\n"
+        p1.write_bytes(original1)
+        op1 = {
+            "op": "edit", "old": "START\n\tfoo", "new": "X",
+            "expected_count": 1, "context_after": "END",
+        }
+        _args1, res1 = dry_run(p1, op1)
+        sc1 = res1["structuredContent"]
+        self.assertEqual(sc1["failureClass"], "RE_READ_REQUIRED")
+        self.assertEqual(sc1["recommendedAction"]["type"], "re_read_file")
+        self.assertNotIn("retryStrategy", sc1)
+
+        _args1b, res1b = dry_run(p1, op1, {"autoMatch": True})
+        self.assertTrue(res1b["isError"])
+        sc1b = res1b["structuredContent"]
+        self.assertEqual(sc1b["failureClass"], "RE_READ_REQUIRED")
+        self.assertNotIn("retryStrategy", sc1b)
+        self.assertNotEqual(sc1b.get("recommendedAction", {}).get("type"), "retry")
+        self.assertEqual(p1.read_bytes(), original1)
+
+        p2 = self.root / "multi-relaxed.txt"
+        p2.write_bytes(b"def a():\n    return 1\n\ndef b():\n  return 1\n")
+        op2 = {
+            "op": "edit", "old": "\treturn 1", "new": "X",
+            "expected_count": 1,
+        }
+        _args2, res2 = dry_run(p2, op2)
+        sc2 = res2["structuredContent"]
+        self.assertEqual(sc2["failureClass"], "RE_READ_REQUIRED")
+        self.assertNotIn("retryStrategy", sc2)
+
+        p3 = self.root / "long-old.txt"
+        original3 = (("x" * 1050) + "\n").encode("utf-8")
+        p3.write_bytes(original3)
+        long_old = (" " + "x" * 1050) + "\nmissing_tail\n"
+        op3 = {"op": "edit", "old": long_old, "new": "X", "expected_count": 1}
+        _args3, res3 = dry_run(p3, op3)
+        sc3 = res3["structuredContent"]
+        self.assertEqual(sc3["failureClass"], "RE_READ_REQUIRED")
+        self.assertNotIn("retryStrategy", sc3)
+        self.assertTrue(sc3["failedOperation"]["targetTruncated"])
+        self.assertEqual(len(sc3["targetFragment"]), 1000)
+        self.assertEqual(p3.read_bytes(), original3)
+
+        p4 = self.root / "clean-indent.txt"
+        original4 = b"def foo():\n    return 1\n"
+        p4.write_bytes(original4)
+        op4 = {
+            "op": "edit", "old": "def foo():\n\treturn 1",
+            "new": "def foo():\n    return 2", "expected_count": 1,
+        }
+        args4, res4 = dry_run(p4, op4)
+        sc4 = res4["structuredContent"]
+        self.assertEqual(sc4["failureClass"], "RETRYABLE")
+        patch4 = sc4["retryStrategy"]["argumentsPatch"]
+        self.assertEqual(patch4, {"autoMatch": True})
+        retry_args = dict(args4)
+        retry_args.update(patch4)
+        retry_res = _tool_call("safe_edit_transaction", retry_args)["result"]
+        retry_sc = retry_res["structuredContent"]
+        self.assertTrue(retry_sc["ok"])
+        tx_id = retry_sc["transactionId"]
+        cancel_res = _tool_call(
+            "safe_edit_transaction", {"cancelTransactionId": tx_id}
+        )["result"]["structuredContent"]
+        self.assertTrue(cancel_res["ok"])
+        self.assertTrue(cancel_res["cancelled"])
+        self.assertEqual(p4.read_bytes(), original4)
+
+    def test_transaction_retry_patch_checks_post_prior_ops_buffer(self):
+        def run_dry(path, ops, extra=None):
+            sha = server.execute_tool(
+                "safe_edit_stat", {"files": [str(path)]}
+            )["files"][0]["sha256"]
+            args = {
+                "dryRun": True,
+                "detail": "compact",
+                "files": [{
+                    "file": str(path),
+                    "expectedSha256": sha,
+                    "operations": ops,
+                }],
+            }
+            if extra:
+                args.update(extra)
+            return args, _tool_call("safe_edit_transaction", args)["result"]
+
+        neg = self.root / "seq-neg.txt"
+        original_neg = b"foo\nbar\n"
+        neg.write_bytes(original_neg)
+        neg_ops = [
+            {"op": "edit", "old": "bar\n", "new": "", "expected_count": 1},
+            {"op": "edit", "old": "\tbar", "new": "baz", "expected_count": 1},
+        ]
+        _args, res = run_dry(neg, neg_ops)
+        sc = res["structuredContent"]
+        self.assertEqual(sc["failureClass"], "RE_READ_REQUIRED")
+        self.assertNotIn("retryStrategy", sc)
+
+        _args_b, res_b = run_dry(neg, neg_ops, {"autoMatch": True})
+        sc_b = res_b["structuredContent"]
+        self.assertEqual(sc_b["failureClass"], "RE_READ_REQUIRED")
+        self.assertNotIn("retryStrategy", sc_b)
+        self.assertEqual(neg.read_bytes(), original_neg)
+
+        pos = self.root / "seq-pos.txt"
+        original_pos = b"foo\nbar\n"
+        pos.write_bytes(original_pos)
+        pos_ops = [
+            {"op": "edit", "old": "foo", "new": "FOO", "expected_count": 1},
+            {"op": "edit", "old": "\tbar", "new": "baz", "expected_count": 1},
+        ]
+        pos_args, pos_res = run_dry(pos, pos_ops)
+        pos_sc = pos_res["structuredContent"]
+        self.assertEqual(pos_sc["failureClass"], "RETRYABLE")
+        patch = pos_sc["retryStrategy"]["argumentsPatch"]
+        self.assertEqual(patch, {"autoMatch": True})
+        retry_args = dict(pos_args)
+        retry_args.update(patch)
+        retry_sc = _tool_call(
+            "safe_edit_transaction", retry_args
+        )["result"]["structuredContent"]
+        self.assertTrue(retry_sc["ok"])
+        cancel = _tool_call(
+            "safe_edit_transaction",
+            {"cancelTransactionId": retry_sc["transactionId"]},
+        )["result"]["structuredContent"]
+        self.assertTrue(cancel["ok"])
+        self.assertEqual(pos.read_bytes(), original_pos)
+
+    def test_stat_rejects_duplicate_files_with_indexed_validation_error(self):
+        target = self.root / "dup-stat.txt"
+        target.write_bytes(b"l1\nl2\nl3\nl4\nl5\n")
+        other = self.root / "other-stat.txt"
+        other.write_bytes(b"x\n")
+
+        tools_resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )["result"]["tools"]
+        stat_tool = next(t for t in tools_resp if t["name"] == "safe_edit_stat")
+        self.assertIn("one entry per file", stat_tool["description"])
+        self.assertIn(
+            "one entry per file",
+            stat_tool["inputSchema"]["properties"]["files"]["description"],
+        )
+
+        dup_cases = [
+            [
+                {"file": str(target), "read": True, "startLine": 1, "endLine": 2},
+                {"file": str(target), "read": True, "startLine": 3, "endLine": 4},
+            ],
+            [str(target), {"file": str(target), "read": True, "startLine": 2, "endLine": 3}],
+        ]
+        for files in dup_cases:
+            with self.subTest(files=files):
+                result = _tool_call(
+                    "safe_edit_stat", {"detail": "compact", "files": files}
+                )["result"]
+                self.assertTrue(result["isError"])
+                payload = result["structuredContent"]
+                self.assertEqual(payload["failureReason"], "validation_error")
+                self.assertEqual(payload["error"]["type"], "validation_error")
+                msg = payload["error"]["message"]
+                self.assertIn("files[1]", msg)
+                self.assertIn("files[0]", msg)
+                self.assertIn("duplicate", msg)
+                self.assertLess(len(result["content"][0]["text"]), 1200)
+
+        ok_result = _tool_call(
+            "safe_edit_stat",
+            {"detail": "compact", "files": [str(target), str(other)]},
+        )["result"]["structuredContent"]
+        self.assertTrue(ok_result["ok"])
+        self.assertEqual(len(ok_result["files"]), 2)
+
+    def test_transaction_missing_fence_failure_returns_fragment_for_recovery(self):
+        fence = "   ```"
+        content = (
+            '         "binaryDir": "${sourceDir}/build",\n'
+            '         "cacheVariables": {\n'
+            '           "SKETCHUP_SDK": "<本机 SketchUp SDK 路径>",\n'
+            '           "BOOST_SDK": "<本机 Boost 1.80 路径>",\n'
+            '           "OPENSSL_SDK": "<本机 OpenSSL 路径>",\n'
+            '           "DFC_ACADSDK_SOURCE_DIR": "<本机 AcadSDK 路径>"\n'
+            '         }\n'
+            '       }\n'
+            '     ]\n'
+            '   }\n'
+            '   ```\n'
+            '\n'
+            '   配置后用 `cmake --preset local`、`cmake --build build --config Release --target dfc-sulayout`。\n'
+            '3. **本机环境变量**：`SKETCHUP_SDK`、`BOOST_SDK`、`OPENSSL_SDK` 与 `DFC_ACCORECONSOLE` 均支持同名环境变量注入；也可把 `set` 语句写到 `build/local-env.bat`（位于已忽略的 `build/` 下）在本地终端先执行。`test/run_probe.py` 未指定 `--accoreconsole` 时直接读取 `DFC_ACCORECONSOLE`，两者都未设置会明确报错退出。\n\n'
+        )
+        old_bad = (
+            '          "DFC_ACADSDK_SOURCE_DIR": "<本机 AcadSDK 路径>"\n'
+            '         }\n'
+            '       }\n'
+            '     ]\n'
+            '   }\n'
+            '\n'
+            '   配置后用 `cmake --preset local`、`cmake --build build --config Release --target dfc-sulayout`。\n'
+            '3. **本机环境变量**：`SKETCHUP_SDK`、`BOOST_SDK`、`OPENSSL_SDK` 与 `DFC_ACCORECONSOLE` 均支持同名环境变量注入；也可把 `set` 语句写到 `build/local-env.bat`（位于已忽略的 `build/` 下）在本地终端先执行。`test/run_probe.py` 未指定 `--accoreconsole` 时直接读取 `DFC_ACCORECONSOLE`，两者都未设置会明确报错退出。'
+        )
+        self.assertIn(fence, content)
+        target = self.root / "AGENTS-repro.md"
+        original_bytes = content.encode("utf-8")
+        target.write_bytes(original_bytes)
+        sha = server.execute_tool(
+            "safe_edit_stat", {"files": [str(target)]}
+        )["files"][0]["sha256"]
+
+        result = _tool_call(
+            "safe_edit_transaction",
+            {
+                "dryRun": True,
+                "detail": "compact",
+                "files": [{
+                    "file": str(target),
+                    "expectedSha256": sha,
+                    "operations": [{
+                        "op": "edit",
+                        "old": old_bad,
+                        "new": "updated",
+                        "expected_count": 1,
+                    }],
+                }],
+            },
+        )["result"]
+        self.assertTrue(result["isError"])
+        payload = result["structuredContent"]
+        self.assertEqual(payload["rootCause"], "content_not_found")
+        self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
+        self.assertEqual(payload["recommendedAction"]["type"], "re_read_file")
+        self.assertNotIn("retryStrategy", payload)
+        self.assertFalse(payload["writeAttempted"])
+        self.assertFalse(payload["statRequired"])
+        fragment = payload["closestMatch"]["fragment"]
+        self.assertIn(fragment, content)
+        self.assertIn(fence, fragment)
+        self.assertEqual(target.read_bytes(), original_bytes)
+
+        source_line = next(
+            line for line in fragment.splitlines()
+            if '"DFC_ACADSDK_SOURCE_DIR"' in line
+        )
+        preview = _tool_call(
+            "safe_edit_transaction",
+            {
+                "dryRun": True,
+                "detail": "compact",
+                "files": [{
+                    "file": str(target),
+                    "operations": [{
+                        "op": "edit",
+                        "old": source_line,
+                        "new": source_line.replace(
+                            "<本机 AcadSDK 路径>", "<已更新路径>"
+                        ),
+                        "expected_count": 1,
+                    }],
+                }],
+            },
+        )["result"]["structuredContent"]
+        self.assertTrue(preview["ok"])
+        self.assertIn("transactionId", preview)
+
+        confirmed = _tool_call(
+            "safe_edit_transaction",
+            {"transactionId": preview["transactionId"]},
+        )["result"]["structuredContent"]
+        self.assertTrue(confirmed["written"])
+        self.assertIn(
+            "<已更新路径>", target.read_text(encoding="utf-8")
+        )
+
     def test_resource_limits_match_runtime_and_tool_schemas(self):
         response = server.handle_message(
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
@@ -1677,7 +2277,9 @@ class SafeEditMcpTests(unittest.TestCase):
 
         implementation._validate_stat_arguments(
             {
-                "files": ["unused"] * implementation.MAX_FILES,
+                "files": [
+                    f"unused-{i}" for i in range(implementation.MAX_FILES)
+                ],
                 "maxBytes": implementation.MAX_FILE_BYTES,
             }
         )

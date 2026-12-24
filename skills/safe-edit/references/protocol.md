@@ -36,7 +36,11 @@ MCP limits, or error envelopes. It does not replace the hard rules in
 `safe_edit_stat` (and CLI `stat-many` payload items) accepts `read: true` on
 object file items to return a text window plus `sha256` computed from the exact
 same file read snapshot. Pure string path entries always mean `read: false`.
-Window options require `read: true`:
+Pass one entry per file in `files` (canonical paths must be distinct); duplicate
+entries are rejected by the MCP server with `validation_error` naming both
+indices (`files[i]` and the earlier `files[j]`). For multiple disjoint windows
+of one file, merge them into one wider range or issue separate `safe_edit_stat`
+calls. Window options require `read: true`:
 
 - `startLine` and `endLine` (positive integers, 1-based inclusive): must appear
 together with `startLine <= endLine`; mutually exclusive with `aroundPattern`.

@@ -2611,7 +2611,7 @@ class SafeEditTests(unittest.TestCase):
         )
 
     def test_error_recovery_content_not_found(self):
-        """Test content_not_found results in USER_INPUT failure class."""
+        """Test content_not_found recommends re-reading instead of ask_user."""
         path = self.tmpdir / "not_found.txt"
         path.write_bytes(b"alpha\nbeta\ngamma\n")
 
@@ -2622,9 +2622,420 @@ class SafeEditTests(unittest.TestCase):
         )
 
         payload = json.loads(result.stdout)
-        self.assertEqual(payload["failureClass"], "USER_INPUT")
+        self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
         self.assertEqual(payload["rootCause"], "content_not_found")
-        self.assertEqual(payload["recommendedAction"]["type"], "ask_user")
+        self.assertEqual(payload["recommendedAction"]["type"], "re_read_file")
+        self.assertNotIn("retryStrategy", payload)
+
+    def test_error_recovery_empty_file_match_not_found(self):
+        path = self.tmpdir / "empty_file.txt"
+        path.write_bytes(b"")
+        result = self.run_tool(
+            "edit", "--file", path,
+            "--old", "nonexistent_on_empty", "--new", "x",
+            "--json", expect=2,
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["error"]["type"], "match_not_found")
+        self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
+        self.assertEqual(payload["rootCause"], "content_not_found")
+        self.assertEqual(payload["failureReason"], "content_not_found")
+        self.assertEqual(payload["recommendedAction"]["type"], "re_read_file")
+        self.assertNotIn("retryStrategy", payload)
+        self.assertFalse(payload["written"])
+
+    def _session_fence_fixture(self):
+        fence = "   ```"
+        text = (
+            '         "binaryDir": "${sourceDir}/build",\n'
+            '         "cacheVariables": {\n'
+            '           "SKETCHUP_SDK": "<本机 SketchUp SDK 路径>",\n'
+            '           "BOOST_SDK": "<本机 Boost 1.80 路径>",\n'
+            '           "OPENSSL_SDK": "<本机 OpenSSL 路径>",\n'
+            '           "DFC_ACADSDK_SOURCE_DIR": "<本机 AcadSDK 路径>"\n'
+            '         }\n'
+            '       }\n'
+            '     ]\n'
+            '   }\n'
+            '   ```\n'
+            '\n'
+            '   配置后用 `cmake --preset local`、`cmake --build build --config Release --target dfc-sulayout`。\n'
+            '3. **本机环境变量**：`SKETCHUP_SDK`、`BOOST_SDK`、`OPENSSL_SDK` 与 `DFC_ACCORECONSOLE` 均支持同名环境变量注入；也可把 `set` 语句写到 `build/local-env.bat`（位于已忽略的 `build/` 下）在本地终端先执行。`test/run_probe.py` 未指定 `--accoreconsole` 时直接读取 `DFC_ACCORECONSOLE`，两者都未设置会明确报错退出。\n\n'
+        )
+        old_bad = (
+            '          "DFC_ACADSDK_SOURCE_DIR": "<本机 AcadSDK 路径>"\n'
+            '         }\n'
+            '       }\n'
+            '     ]\n'
+            '   }\n'
+            '\n'
+            '   配置后用 `cmake --preset local`、`cmake --build build --config Release --target dfc-sulayout`。\n'
+            '3. **本机环境变量**：`SKETCHUP_SDK`、`BOOST_SDK`、`OPENSSL_SDK` 与 `DFC_ACCORECONSOLE` 均支持同名环境变量注入；也可把 `set` 语句写到 `build/local-env.bat`（位于已忽略的 `build/` 下）在本地终端先执行。`test/run_probe.py` 未指定 `--accoreconsole` 时直接读取 `DFC_ACCORECONSOLE`，两者都未设置会明确报错退出。'
+        )
+        return text, old_bad, fence
+
+    def test_missing_fence_not_diagnosed_as_indentation_retry(self):
+        module = self._import_safe_edit()
+        text, old_bad, fence = self._session_fence_fixture()
+
+        for _label, ii, ie, nw in module._AUTO_MATCH_PIPELINE:
+            norm_old = module.normalize_for_match(
+                old_bad, ignore_indent=ii, ignore_eol=ie, normalize_whitespace=nw
+            )
+            norm_text = module.normalize_for_match(
+                text, ignore_indent=ii, ignore_eol=ie, normalize_whitespace=nw
+            )
+            self.assertNotIn(norm_old, norm_text)
+
+        analysis = module.analyze_match_failure(old_bad, text, "match_not_found")
+        self.assertEqual(analysis["failureClass"], "RE_READ_REQUIRED")
+        self.assertEqual(analysis["rootCause"], "content_not_found")
+        self.assertEqual(analysis["recommendedAction"]["type"], "re_read_file")
+        self.assertIsNone(analysis["retryStrategy"])
+        self.assertLess(analysis["closestMatch"]["similarity"], module.SIMILAR_CONTENT_THRESHOLD)
+        fragment = analysis["closestMatch"].get("fragment")
+        self.assertIsNotNone(fragment)
+        self.assertIn(fragment, text)
+        self.assertIn(fence, fragment)
+
+        path = self.tmpdir / "agents_md_repro.txt"
+        path.write_bytes(text.encode("utf-8"))
+        old_path = self.tmpdir / "agents_md_old.txt"
+        old_path.write_bytes(old_bad.encode("utf-8"))
+
+        result = self.run_tool(
+            "edit", "--file", path,
+            "--old-file", old_path, "--new", "replacement",
+            "--expected-count", "1", "--json", expect=2,
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
+        self.assertEqual(payload["rootCause"], "content_not_found")
+        self.assertEqual(payload["recommendedAction"]["type"], "re_read_file")
+        self.assertNotIn("retryStrategy", payload)
+        closest = payload["closestMatch"]
+        self.assertIn(closest["fragment"], text)
+        self.assertIn(fence, closest["fragment"])
+        self.assertFalse(payload["written"])
+        self.assertEqual(path.read_bytes(), text.encode("utf-8"))
+
+        source_line = next(
+            line for line in closest["fragment"].splitlines()
+            if '"DFC_ACADSDK_SOURCE_DIR"' in line
+        )
+        self.assertIn(source_line, text)
+        updated = self.run_tool(
+            "edit", "--file", path,
+            "--old", source_line,
+            "--new", source_line.replace("<本机 AcadSDK 路径>", "<已更新路径>"),
+            "--expected-count", "1", "--json",
+        )
+        self.assertTrue(json.loads(updated.stdout)["ok"])
+
+    def test_retry_strategy_only_when_relaxation_matches(self):
+        module = self._import_safe_edit()
+        fence_text, missing_fence_old, _fence = self._session_fence_fixture()
+        cases = [
+            (
+                "indent_only",
+                "def foo():\n\treturn 1",
+                "def foo():\n    return 1\n",
+                "indentation_difference",
+            ),
+            (
+                "line_wrap",
+                "alpha beta",
+                "alpha\nbeta\n",
+                "whitespace_difference",
+            ),
+            (
+                "eol_only",
+                "alpha\r\nbeta",
+                "alpha\nbeta\n",
+                "line_ending_difference",
+            ),
+            (
+                "missing_fence",
+                missing_fence_old,
+                fence_text,
+                None,
+            ),
+            (
+                "extra_line_in_old",
+                "alpha\nEXTRA LINE\nbeta",
+                "alpha\nbeta\n",
+                None,
+            ),
+            (
+                "whitespace_only_missing",
+                "    ",
+                "a\nb\n",
+                None,
+            ),
+            (
+                "eol_only_target_missing",
+                "\r\n",
+                "a\nb\n",
+                None,
+            ),
+        ]
+        for label, old, text, expected_cause in cases:
+            with self.subTest(case=label):
+                self.assertNotIn(old, text)
+                analysis = module.analyze_match_failure(old, text, "match_not_found")
+                if expected_cause is not None:
+                    self.assertEqual(analysis["failureClass"], "RETRYABLE")
+                    self.assertEqual(analysis["rootCause"], expected_cause)
+                    self.assertEqual(analysis["recommendedAction"]["type"], "retry")
+                else:
+                    self.assertNotEqual(analysis["failureClass"], "RETRYABLE")
+                    self.assertEqual(analysis["failureClass"], "RE_READ_REQUIRED")
+                    self.assertEqual(analysis["recommendedAction"]["type"], "re_read_file")
+
+                patch = (analysis.get("retryStrategy") or {}).get("argumentsPatch")
+                if analysis["failureClass"] == "RETRYABLE":
+                    self.assertIsNotNone(patch)
+                    op = {"op": "edit", "old": old, "new": "REPLACED_SENTINEL", "expected_count": 1}
+                    if patch.get("autoMatch"):
+                        _out, changed, _strategy = module.apply_literal_edit_cascade(
+                            text, op, "\n"
+                        )
+                        self.assertGreaterEqual(changed, 1)
+                    elif patch.get("autoEolMatch"):
+                        _out, changed, _strategy = module.apply_literal_edit(
+                            text, op, "\n", ignore_eol=True
+                        )
+                        self.assertGreaterEqual(changed, 1)
+                    else:
+                        self.fail(f"unexpected retryStrategy patch: {patch}")
+                else:
+                    self.assertIsNone(analysis["retryStrategy"])
+
+    def test_retry_patch_ground_truth_with_context_count_and_op_kind(self):
+        module = self._import_safe_edit()
+
+        def analyze(text, op):
+            try:
+                module.apply_operations(text, [dict(op)], "\n")
+            except module.SafeEditError as exc:
+                return module.build_error_payload(
+                    exc, file_path="unit.txt", command="transaction", text=text
+                )
+            self.fail(f"expected match failure for {op}")
+
+        context_text = "START\n    foo\n    bar\nEND\n"
+        context_op = {
+            "op": "edit", "old": "START\n\tfoo", "new": "X",
+            "expected_count": 1, "context_after": "END",
+        }
+        context_payload = analyze(context_text, context_op)
+        self.assertEqual(context_payload["failureClass"], "RE_READ_REQUIRED")
+        self.assertEqual(context_payload["recommendedAction"]["type"], "re_read_file")
+        self.assertNotIn("retryStrategy", context_payload)
+
+        multi_text = "def a():\n    return 1\n\ndef b():\n  return 1\n"
+        multi_op = {
+            "op": "edit", "old": "\treturn 1", "new": "X",
+            "expected_count": 1,
+        }
+        multi_payload = analyze(multi_text, multi_op)
+        self.assertEqual(multi_payload["failureClass"], "RE_READ_REQUIRED")
+        self.assertNotIn("retryStrategy", multi_payload)
+
+        regex_text = "a   b\n"
+        regex_op = {
+            "op": "regex", "pattern": "a b", "replacement": "ab",
+            "expected_count": 1,
+        }
+        regex_payload = analyze(regex_text, regex_op)
+        self.assertEqual(regex_payload["failureClass"], "RE_READ_REQUIRED")
+        self.assertNotIn("retryStrategy", regex_payload)
+
+        clean_text = "def foo():\n    return 1\n"
+        clean_op = {
+            "op": "edit", "old": "def foo():\n\treturn 1",
+            "new": "def foo():\n    return 2", "expected_count": 1,
+        }
+        clean_payload = analyze(clean_text, clean_op)
+        self.assertEqual(clean_payload["failureClass"], "RETRYABLE")
+        self.assertEqual(
+            clean_payload["retryStrategy"]["argumentsPatch"], {"autoMatch": True}
+        )
+
+    def test_batch_global_context_fallback_ground_truth_for_retry_patch(self):
+        negative_cases = [
+            (
+                "--context-before",
+                "OTHER\n    foo\nEND\nCTX\nplain\n",
+                "CTX",
+            ),
+            (
+                "--context-after",
+                "plain\nCTX\nEND\n    foo\nOTHER\n",
+                "CTX",
+            ),
+        ]
+        for flag, text, ctx in negative_cases:
+            with self.subTest(flag=flag):
+                path = self.tmpdir / ("neg" + flag + ".txt")
+                raw = text.encode("utf-8")
+                path.write_bytes(raw)
+                ops_json = json.dumps([
+                    {"op": "edit", "old": "\tfoo", "new": "BAR", "expected_count": 1}
+                ])
+                result = self.run_tool(
+                    "batch", "--file", path, "--ops", ops_json,
+                    flag, ctx, "--json", expect=2,
+                )
+                payload = json.loads(result.stdout)
+                self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
+                self.assertNotIn("retryStrategy", payload)
+                self.assertEqual(path.read_bytes(), raw)
+                self.run_tool(
+                    "batch", "--file", path, "--ops", ops_json,
+                    flag, ctx, "--auto-match", "--json", expect=2,
+                )
+
+        positive_cases = [
+            ("--context-before", "CTX\n    foo\nEND\n", "CTX", b"CTX\n    BAR\nEND\n"),
+            ("--context-after", "    foo\nEND\n", "END", b"    BAR\nEND\n"),
+        ]
+        for flag, text, ctx, expected_bytes in positive_cases:
+            with self.subTest(positive=flag):
+                path = self.tmpdir / ("pos" + flag + ".txt")
+                path.write_bytes(text.encode("utf-8"))
+                ops_json = json.dumps([
+                    {"op": "edit", "old": "\tfoo", "new": "BAR", "expected_count": 1}
+                ])
+                result = self.run_tool(
+                    "batch", "--file", path, "--ops", ops_json,
+                    flag, ctx, "--json", expect=2,
+                )
+                payload = json.loads(result.stdout)
+                self.assertEqual(payload["failureClass"], "RETRYABLE")
+                self.assertEqual(
+                    payload["retryStrategy"]["argumentsPatch"], {"autoMatch": True}
+                )
+                self.run_tool(
+                    "batch", "--file", path, "--ops", ops_json,
+                    flag, ctx, "--auto-match", expect=0,
+                )
+                self.assertEqual(path.read_bytes(), expected_bytes)
+
+        override_path = self.tmpdir / "override_ctx.txt"
+        override_path.write_bytes(b"LOCAL_CTX\n    foo\nEND\nGLOBAL_CTX\n")
+        override_ops = json.dumps([
+            {
+                "op": "edit", "old": "\tfoo", "new": "BAR",
+                "expected_count": 1, "context_before": "LOCAL_CTX",
+            }
+        ])
+        override_result = self.run_tool(
+            "batch", "--file", override_path, "--ops", override_ops,
+            "--context-before", "GLOBAL_CTX", "--json", expect=2,
+        )
+        override_payload = json.loads(override_result.stdout)
+        self.assertEqual(override_payload["failureClass"], "RETRYABLE")
+        self.assertEqual(
+            override_payload["retryStrategy"]["argumentsPatch"], {"autoMatch": True}
+        )
+
+    def test_default_context_fallback_preserved_for_error_payload(self):
+        module = self._import_safe_edit()
+        text = "OTHER\n    foo\nEND\nCTX\nplain\n"
+        op = {"op": "edit", "old": "\tfoo", "new": "BAR", "expected_count": 1}
+        exc = None
+        try:
+            module.apply_operations(text, [dict(op)], "\n", context_before="CTX")
+        except module.SafeEditError as caught:
+            exc = caught
+        self.assertIsNotNone(exc)
+        setattr(exc, "_diagnostic_default_context_before", "CTX")
+        setattr(exc, "_diagnostic_default_context_after", None)
+        payload = module.build_error_payload(
+            exc, file_path="unit.txt", command="batch", text=text
+        )
+        self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
+        self.assertNotIn("retryStrategy", payload)
+
+        cause = module.SafeEditError("cause")
+        setattr(cause, "_diagnostic_default_context_before", "CTX")
+        setattr(cause, "_diagnostic_default_context_after", "AFTER")
+        try:
+            module._fail_preserving_diagnostics("wrapped", cause)
+        except module.SafeEditError as wrapped:
+            self.assertEqual(
+                getattr(wrapped, "_diagnostic_default_context_before", None), "CTX"
+            )
+            self.assertEqual(
+                getattr(wrapped, "_diagnostic_default_context_after", None), "AFTER"
+            )
+        else:
+            self.fail("expected wrapped SafeEditError")
+
+    def test_retry_not_recommended_after_auto_match_exhausted(self):
+        module = self._import_safe_edit()
+        direct = module.analyze_match_failure(
+            "    foo", "foo\nbar\n", "match_not_found",
+            auto_match_exhausted=True,
+        )
+        self.assertEqual(direct["failureClass"], "RE_READ_REQUIRED")
+        self.assertEqual(direct["recommendedAction"]["type"], "re_read_file")
+        self.assertIsNone(direct["retryStrategy"])
+
+        text = "START\n    foo\n    bar\nEND\n"
+        op = {
+            "op": "edit", "old": "START\n\tfoo", "new": "X",
+            "expected_count": 1, "context_after": "END",
+        }
+        try:
+            module.apply_operations(text, [op], "\n", auto_match=True)
+        except module.SafeEditError as exc:
+            self.assertTrue(getattr(exc, "_diagnostic_auto_match_exhausted", False))
+            payload = module.build_error_payload(
+                exc, file_path="unit.txt", command="transaction", text=text
+            )
+        else:
+            self.fail("expected auto-match exhaustion")
+        self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
+        self.assertNotIn("retryStrategy", payload)
+
+        class _Cause(Exception):
+            pass
+
+        cause = _Cause("wrapped")
+        setattr(cause, "_diagnostic_auto_match_exhausted", True)
+        setattr(cause, "_diagnostic_newline", "\r\n")
+        try:
+            module._fail_preserving_diagnostics("wrapped", cause)
+        except module.SafeEditError as wrapped_exc:
+            self.assertTrue(
+                getattr(wrapped_exc, "_diagnostic_auto_match_exhausted", False)
+            )
+            self.assertEqual(
+                getattr(wrapped_exc, "_diagnostic_newline", None), "\r\n"
+            )
+        else:
+            self.fail("expected wrapped SafeEditError")
+
+    def test_closest_match_fragment_bounded_and_on_similar_content(self):
+        module = self._import_safe_edit()
+        text = "def calculate(x, y):\n    return x + y\n"
+        old = "def calculate(x, y):\n    return x * y\n"
+        analysis = module.analyze_match_failure(old, text, "match_not_found")
+        self.assertEqual(analysis["rootCause"], "similar_content_exists")
+        fragment = analysis["closestMatch"].get("fragment")
+        self.assertIsNotNone(fragment)
+        self.assertIn(fragment, text)
+
+        long_line = "value = '" + ("a" * 1500) + "'"
+        long_text = long_line + "\nsecond = 1\nthird = 2\n"
+        long_old = long_line.replace("aaaa", "bbbb", 1)
+        long_analysis = module.analyze_match_failure(long_old, long_text, "match_not_found")
+        closest = long_analysis["closestMatch"]
+        self.assertEqual(len(closest["fragment"]), module._DIAGNOSTIC_FRAGMENT_MAX_CHARS)
+        self.assertTrue(closest["fragmentTruncated"])
+        self.assertIn(closest["fragment"], long_text)
 
     def test_error_recovery_multiple_matches(self):
         """Test multiple matches scenario."""
@@ -2685,12 +3096,12 @@ class SafeEditTests(unittest.TestCase):
         self.assertEqual(payload["recommendedAction"]["type"], "retry")
         self.assertIn("retryStrategy", payload)  # Only RETRYABLE has retryStrategy
 
-        # content_not_found -> USER_INPUT -> ask_user
+        # content_not_found -> RE_READ_REQUIRED -> re_read_file
         path.write_bytes(b"alpha\n")
         result = self.run_tool("edit", "--file", path, "--old", "nonexistent_xyz", "--new", "x", "--json", expect=2)
         payload = json.loads(result.stdout)
-        self.assertEqual(payload["failureClass"], "USER_INPUT")
-        self.assertEqual(payload["recommendedAction"]["type"], "ask_user")
+        self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
+        self.assertEqual(payload["recommendedAction"]["type"], "re_read_file")
         self.assertNotIn("retryStrategy", payload)
 
     def test_error_similar_content_exists_re_read_required(self):
@@ -3186,11 +3597,11 @@ class SafeEditTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload["error"]["type"], "match_not_found")
         self.assertNotIn("closestMatch", payload)
-        self.assertEqual(payload["failureClass"], "USER_INPUT")
+        self.assertEqual(payload["failureClass"], "RE_READ_REQUIRED")
         self.assertEqual(payload["rootCause"], "content_not_found")
         self.assertEqual(payload["failureReason"], "content_not_found")
         self.assertEqual(payload["error"]["reason"], "content_not_found")
-        self.assertEqual(payload["recommendedAction"]["type"], "ask_user")
+        self.assertEqual(payload["recommendedAction"]["type"], "re_read_file")
         self.assertGreater(payload["recommendedAction"]["confidence"], 0)
         self.assertFalse(payload["written"])
 

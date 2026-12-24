@@ -158,7 +158,7 @@ MCP 常驻进程内的会话哈希缓存。宿主内置 Read 工具不会写服�
 
 | 层级 | 规则 |
 |---|---|
-| 窗口选择 | 默认从第 1 行起；显式 `startLine`/`endLine`（须成对、`startLine <= endLine`，闭区间）与 `aroundPattern`（单行字面量子串、非正则、取首个命中行，配 `contextLines` 默认上下各 40 行）互斥；窗口参数必须与 `read: true` 一起用 |
+| 窗口选择 | 每个文件在 `files` 中只能传一条（重复路径返回 `validation_error`；同一文件的多个不相邻窗口请合并为较大区间或分次调用）；默认从第 1 行起；显式 `startLine`/`endLine`（须成对、`startLine <= endLine`，闭区间）与 `aroundPattern`（单行字面量子串、非正则、取首个命中行，配 `contextLines` 默认上下各 40 行）互斥；窗口参数必须与 `read: true` 一起用 |
 | 单行截断 | 行正文（不含 EOL）上限 2,000 字符；超长正文切到前 2,000 字符后完整保留原 EOL（CRLF 不会切成孤立 CR），不注入标记文本，并标 `hasTruncatedLines: true` |
 | 单文件上限 | 默认 250 行 / 16,384 字符；显式 `startLine`+`endLine` 放宽到 500 行 / 32,768 字符；截短时标 `truncatedByLimit: true` 并给 `nextStartLine` |
 | 批次总预算 | 所有 `read: true` 文件共享 49,152（48 KiB）字符：空窗口和 NUL 省略窗口不占预算；需求总和超预算时，≤24 个候选文件走 Water-filling 均分，>24 个文件先给前 24 个非空文件最多 2,048 字符保底，再把剩余及富余额度给未满足文件做 Water-filling，全部按完整行边界截取 |
@@ -492,11 +492,11 @@ stdout/stderr 契约：CLI 把 stdio 固定为 UTF-8——`--json` 结果行经 
 | `failedFile` | 事务内失败文件的 1-based 序号和路径 |
 | `failedOperation` | 失败操作的 1-based 序号、操作类型和有上限的目标片段 |
 | `failureReason` | 面向调用方的直接失败原因；匹配错误时等同于 `rootCause` |
-| `failureClass` | `RETRYABLE`（可自动重试）、`RE_READ_REQUIRED`（需重新读取文件）、`USER_INPUT`（需用户修正）、`FATAL`（不可恢复） |
+| `failureClass` | `RETRYABLE`（可自动重试）、`RE_READ_REQUIRED`（需重新读取或对照附近片段修正目标）、`FATAL`（不可恢复）；匹配失败不再返回 `USER_INPUT` |
 | `rootCause` | 根因分类：`indentation_difference`、`line_ending_difference`、`whitespace_difference`、`context_mismatch`、`count_mismatch`、`content_not_found`、`multiple_matches`、`similar_content_exists` |
-| `closestMatch` | 最接近匹配的位置、片段和相似度（0.0–1.0） |
-| `recommendedAction` | 推荐的恢复动作（`retry`、`re_read_file`、`re_stat_and_retry`、`ask_user`、`stop`）及其置信度 |
-| `retryStrategy` | 仅 `RETRYABLE` 时返回；`argumentsPatch` 是事务级参数，只能在所有 edit 均有 `expected_count` 时合并到一次 dry-run |
+| `closestMatch` | 最接近匹配的行号 `line` 和相似度 `similarity`（0.0–1.0）；有模糊候选的非重试类匹配失败时还附原文候选片段 `fragment`（上限 1000 字符，截断时附 `fragmentTruncated: true`，仅作定位参考） |
+| `recommendedAction` | 推荐的恢复动作（`retry`、`re_read_file`、`re_stat_and_retry`、`stop`）及其置信度；`content_not_found` 和 `similar_content_exists` 返回 `re_read_file`，不再对匹配失败返回 `ask_user` |
+| `retryStrategy` | 仅经真实等价匹配校验通过的 `RETRYABLE` 返回；`argumentsPatch` 是事务级参数，只能在所有 edit 均有 `expected_count` 时合并到一次 dry-run |
 | `phase` / `failureStage` | 事务匹配失败时标识 prepare 阶段及 target/context_filter；后者再由 `contextField` 指出 before/after |
 | `writeAttempted` | `false` 表示尚未进入写阶段 |
 | `statRequired` | `false` 表示可复用原 `expectedSha256`，无需重新 stat |
@@ -507,6 +507,16 @@ stdout/stderr 契约：CLI 把 stdio 固定为 UTF-8——`--json` 结果行经 
 `expected_count` 时，才可复用原哈希把 patch 合并到 `dryRun: true` 请求；
 检查预演后仅用返回的 `transactionId` 确认。缺少计数或预演不符合预期时应
 重新读取，不能直接提交放宽后的请求。
+
+只有对应补丁在失败操作实际面对的文本状态上按真实参数（含 `context_before`/`context_after`
+与 `expected_count`）做等价匹配模拟能通过时，才会返回 `RETRYABLE` 与 `argumentsPatch`；
+放宽后目标虽存在但上下文不匹配、命中次数不符，目标不是 `edit` 操作，或 `autoMatch`
+已经失败过的，同样返回 `RE_READ_REQUIRED` 而不是重试建议。这类
+`content_not_found` / `similar_content_exists` 失败返回 `re_read_file`；有模糊候选时还附
+`closestMatch.fragment`（原文候选片段），供直接摘取核对无误的行修正 `old` 并复用原哈希
+重试，无需先重新 stat 或向用户提问。注意 `fragment` 是定位上下文而非完整的 `old`
+替代品：不要整段盲替目标；当 `fragmentTruncated: true`、片段未覆盖差异点或边界无法
+确认时，先用 `safe_edit_stat(read: true)` 读取精确窗口再改。
 
 ### 过期哈希恢复
 

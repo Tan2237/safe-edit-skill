@@ -26,8 +26,11 @@ edit --old X --new Y --expected-count 1
     +- failureStage = context_filter
     |   +- use contextField, re-read that candidate window, refresh only stale context
     |
-    +- RE_READ_REQUIRED / USER_INPUT
-        +- re-read or ask; do not jump directly to fuzzy matching
+    +- RE_READ_REQUIRED
+        +- content_not_found / similar_content_exists -> take verified lines from
+          closestMatch.fragment when present to fix old (reusing current hash); re-read
+          target window if fragment is truncated or insufficient; never ask_user for
+          transcription drift or loop an autoMatch retry that already failed
 ```
 
 When `writeAttempted` is false, a prepare-stage retry does not require another
@@ -35,7 +38,13 @@ stat. Because `argumentsPatch` is transaction-wide, merge it only when every
 edit operation has an explicit `expected_count`, force that retry to
 `dryRun: true`, review the preview, then confirm only its `transactionId`.
 Otherwise re-read instead of broadening the request. Use
-`--explain-match-failure` when no structured patch is available.
+`--explain-match-failure` when no structured patch is available. `RETRYABLE`
+`argumentsPatch` is emitted only after an equivalent match check on the full
+target with the operation's context and expected count succeeds; failures
+caused by missing/extra non-whitespace lines, mismatched context, non-`edit`
+operations, or relaxed occurrence-count drift return `RE_READ_REQUIRED` instead.
+If a merged dry-run fails again, follow the new failure's recovery fields rather
+than re-applying the same patch.
 
 ## Stale hashes
 

@@ -46,10 +46,11 @@ Read these only when their trigger applies; they are part of the protocol:
 
 ## Batching and Confirmation Rules
 
-1. Call `safe_edit_stat` once with all related existing files; use object items
-   with `read: true` (optional `startLine`/`endLine` or `aroundPattern` with
-   `contextLines`) to also read snippets in that same call. Cache `sha256` and
-   `editStrategy`.
+1. Call `safe_edit_stat` once with all related existing files (one entry per
+   file — never repeat a file to read two windows; merge ranges or make separate
+   calls); use object items with `read: true` (optional `startLine`/`endLine` or
+   `aroundPattern` with `contextLines`) to also read snippets in that same call.
+   Cache `sha256` and `editStrategy`.
 2. After a confirmed successful write, reuse the returned `sha256` (the server
    session cache also refreshes it). Re-run stat only after file recreation
    without a returned hash, an uncertain or failed write phase, or eviction.
