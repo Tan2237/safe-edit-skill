@@ -9,7 +9,7 @@
 - 单文件 Python 标准库实现，Windows/Linux/macOS 通用；native binding 按需解析并在进程内复用，handle、buffer 和错误状态仍按调用创建。
 - `inspect` 只检查不写入，可输出编码、BOM、行尾统计、文件大小、行数、NUL 字符和权限位。
 - `stat` 简洁摘要，包含编码、BOM、行尾统计、文件大小、行数，以及推荐的编辑策略（`editStrategy`）。
-- `stat-many` 在一个进程内检查多个文件，并用随机临时名探测能力；同父目录结果短期合并，temp/lock 标志共用一次 probe；结果只是 best-effort 观测。
+- `stat-many` 在一个进程内检查多个文件，并用随机临时名探测能力；同父目录结果短期合并，temp/lock 标志共用一次 probe；结果只是 best-effort 观测。文件访问或解码失败只标记对应条目，其他文件的摘要和内容仍返回。
 - `preflight` 在写入前报告 Python、stdin、Base64、临时目录、锁和目标目录能力。
 - `transaction` 接收结构化多文件请求，先生成不可变 prepared plan，再按稳定顺序加锁并统一重验路径、身份与哈希后写入；失败时执行冲突安全的尽力回滚。
 - 结构化事务先精确匹配，再仅对多行目标或上下文回退到 LF/CRLF/CR 兼容匹配；混合行尾文件也无需为纯 EOL 差异开启 `autoMatch`。
@@ -19,8 +19,8 @@
 - `create` 受控新建任务成果文件：拒绝覆盖、要求父目录已存在，并强制显式选择编码和行尾。
 - MCP `action: "remove"` 强制先 dry-run 预演、再凭 `transactionId` 确认删除受信工作区内的普通文件；复验路径、身份与哈希并支持事务回滚，拒绝符号链接和越界路径。
 - `convert` 显式转换编码、行尾、最终换行，或清理尾随空白；ASCII space/tab 优先走分阶段短运行快路，复杂或残留模式回退 regex；普通编辑仍保留原格式。
-- 自动检测并保留 `utf-8`、`utf-8-bom`、`gbk`、UTF-16 BOM，以及清晰 NUL 模式下的无 BOM UTF-16。
-- 支持手动指定 `shift-jis`、`big5`、`latin-1`、`utf-16-le`、`utf-16-be`。
+- 自动检测并保留 `utf-8`、`utf-8-bom`、`gbk`、`big5`、`shift-jis`、`euc-kr`、UTF-16 BOM，以及清晰 NUL 模式下的无 BOM UTF-16；多编码候选置信度不足时明确报错并返回 `suggestedEncodings`。
+- 支持手动指定 `cp1252`、`latin-1`、`utf-16-le`、`utf-16-be` 等编码。
 - 自动检测并保留 CRLF、LF、CR 行尾风格。
 - 支持字面量替换、显式正则替换、插入行、文件头追加、文件尾追加、删除行、替换行范围、删除行范围。
 - 支持 stdin、URL-safe/标准 Base64 和文件三类载荷通道，避免 Windows shell 改写多行代码与特殊字符。
@@ -140,7 +140,8 @@ operation 只接受各操作已声明的字段；`old_string`、`expectedCount` 
 已有文件的解码默认自动探测，可用 `inputEncoding` 显式覆盖；`encoding` 在 edit
 中是输出编码，在 create 中是新建文件的显式编码。`safe_edit_stat` 返回的
 `encoding` 描述输入；同编码写回会保留原有 BOM。自动探测覆盖文档列出的
-UTF 与 GBK，其他编码必须显式指定，不能依赖内容猜测。GBK 文件若因 Git
+UTF、GBK、Big5、Shift-JIS 与 EUC-KR；候选评分接近时返回 `encoding_error`
+和 `suggestedEncodings`，此时必须显式选择，不能依赖乱码内容继续编辑。GBK 文件若因 Git
 冲突标记写入 UTF-8 分支名而混合编码，会自动以字节保持方式解码并标记
 `mixedEncoding: true`；其他混合编码可用 `inputEncoding: "latin-1"` 与
 `encoding: "latin-1"` 做字节保持编辑。
@@ -170,11 +171,14 @@ MCP 常驻进程内的会话哈希缓存。宿主内置 Read 工具不会写服�
 |---|---|
 | 窗口选择 | 每个文件在 `files` 中只能传一条（重复路径返回 `validation_error`；同一文件的多个不相邻窗口请合并为较大区间或分次调用）；默认从第 1 行起；显式 `startLine`/`endLine`（须成对、`startLine <= endLine`，闭区间）与 `aroundPattern`（单行字面量子串、非正则、取首个命中行，配 `contextLines` 默认上下各 40 行）互斥；窗口参数必须与 `read: true` 一起用 |
 | 单行截断 | 行正文（不含 EOL）上限 2,000 字符；超长正文切到前 2,000 字符后完整保留原 EOL（CRLF 不会切成孤立 CR），不注入标记文本，并标 `hasTruncatedLines: true` |
-| 单文件上限 | 默认 250 行 / 16,384 字符；显式 `startLine`+`endLine` 放宽到 500 行 / 32,768 字符；截短时标 `truncatedByLimit: true` 并给 `nextStartLine` |
-| 批次总预算 | 所有 `read: true` 文件共享 49,152（48 KiB）字符：空窗口和 NUL 省略窗口不占预算；需求总和超预算时，≤24 个候选文件走 Water-filling 均分，>24 个文件先给前 24 个非空文件最多 2,048 字符保底，再把剩余及富余额度给未满足文件做 Water-filling，全部按完整行边界截取 |
+| 单文件上限 | 默认 1,000 行 / 65,536（64 KiB）字符；显式 `startLine`+`endLine` 放宽到 5,000 行 / 262,144（256 KiB）字符；对象项可用 `maxLines`（最高 1,000,000）和 `maxChars`（不超过该项 `maxBytes`，默认 50 MiB、最高 128 MiB）覆盖；截短时标 `truncatedByLimit: true` 并给 `nextStartLine` |
+| 批次总预算 | 所有 `read: true` 文件默认共享 1,048,576（1 MiB）字符，可用顶层 `totalMaxChars` 调整到最高 128 MiB 字符。不同文件可用各自的 `maxChars` 分配额度，并让 `totalMaxChars` 覆盖所需总额；总预算不足时按 Water-filling 均分，全部按完整行边界截取。空窗口和 NUL 省略窗口不占预算 |
+
+例如给第一个文件约 600,000 字符、第二个约 200,000 字符，可传 `totalMaxChars: 800000`，并分别设置两项 `maxChars: 600000` 和 `maxChars: 200000`。实际返回仍按完整行截取，不切断行尾。
 
 输出标记约定：
 
+- 文件访问、哈希或解码失败不再让整批失败：顶层 `ok: true`，以 `partial`、`succeededFileCount`、`failedFileCount` 汇总；失败条目带自己的 `ok: false`、`error`，编码错误可带 `suggestedEncodings`。请求结构或字段校验错误仍整体拒绝。
 - 窗口正常返回：`content` + `readWindow`（含 `startLine`、`requestedEndLine`、`endLine`、`totalLines`、`hasTruncatedLines`，可选 `nextStartLine`、`matchLine`/`matchCount`、`truncatedByLimit`/`truncatedByBudget`）。未截断行或不跨截断点的原文片段可直接复制为 `old`；**`hasTruncatedLines: true` 时的截断行（或跨截断点拼接文本）不得作为 `old`**。
 - 空窗口（B1 空文件/`startLine > lineCount`，B2 `aroundPattern` 未命中）：`content: ""` 和空窗口 `readWindow`（`requestedEndLine = startLine - 1`；B2 另带 `patternNotFound: true`、`matchCount: 0`），不带 `endLine` 或预算省略标记。空窗口优先于 NUL 判定，窗口之外的 NUL 不影响本窗口输出。
 - 预算省略（C1）：窗口非空但配额连一行完整行都放不下（含配额为 0 或小额正配额小于首行）时省略 `content`，返回 `contentOmittedByBudget: true` 和 `readWindow.truncatedByBudget: true`（此时 `sha256` 等哈希元数据仍有效）。
@@ -327,7 +331,7 @@ MCP 的编辑、新建和明确删除统一使用 `safe_edit_transaction`。
 | editStrategy | 含义 |
 |---|---|
 | `edit-tool` | 使用宿主提供的内置文件编辑工具即可（实际工具名称可能不同） |
-| `safe-edit` | 必须用 safe-edit（文件有 BOM、非 UTF-8 编码、CRLF 行尾等） |
+| `safe-edit` | 必须用 safe-edit（非 UTF-8 编码、CR-only 或混合行尾等）；UTF-8 BOM 与纯 CRLF 可使用当前宿主内置编辑工具 |
 
 如果回退策略是 `safe-edit`，后续对该文件的所有回退编辑都应使用 safe-edit。
 
@@ -953,7 +957,7 @@ parent 和 basename 为准；path 仅供定位，父目录被重新绑定后可�
 
 ## 编码注意事项
 
-自动检测优先级大致是 BOM、UTF-16 NUL 模式、UTF-8、GBK。纯 ASCII 文件会被视为 UTF-8；如果它属于 GBK、Shift-JIS 或 Big5 项目，并且本次要插入非 ASCII 字符，请显式指定：
+自动检测先处理 BOM、UTF-16 NUL 模式和 UTF-8，再对 GBK、Big5、Shift-JIS、EUC-KR 做严格解码与文本特征评分。只有最佳候选具有明确优势时才自动接受；否则返回 `encoding_error`、`suggestedEncodings` 和 `specify_input_encoding` 建议。纯 ASCII 文件会被视为 UTF-8；如果它属于非 UTF-8 项目，并且本次要插入非 ASCII 字符，请显式指定：
 
 ```bash
 python skills/safe-edit/safe_edit.py edit --encoding gbk --file a.cpp --old "name" --new "中文"
@@ -978,7 +982,7 @@ GitHub Actions 在 Windows、Linux、macOS 上分别运行 Python 3.9 与最新 
 | `safe_edit_stat` | 常驻结构化工具：批量检查文件并返回 SHA-256，可选 `read: true` 同快照返回有界片段并填充会话缓存 |
 | `safe_edit_transaction` | 自包含编辑、新建和受控删除；已缓存文件可省略 `expectedSha256`，无需 Skill |
 | `preflight` | CLI 回退：检查运行时、载荷传输、临时目录、锁和目标目录能力 |
-| `stat-many` | 在一个进程内检查多个文件并返回逐文件摘要和 SHA-256 |
+| `stat-many` | 在一个进程内检查多个文件并返回逐文件摘要和 SHA-256；单项访问/解码错误与其他成功结果共存 |
 | `transaction` | 结构化多文件预演、写入和失败回滚 |
 | `create` | 受控创建不存在的任务成果文件；要求显式编码和行尾 |
 | `remove-file` | 受控删除一个明确指定的普通文件；要求工作区根目录和 SHA-256 |

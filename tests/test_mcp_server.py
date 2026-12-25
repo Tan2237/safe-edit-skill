@@ -641,10 +641,16 @@ class SafeEditMcpTests(unittest.TestCase):
         compact_payload = compact["result"]["structuredContent"]
 
         self.assertIn("encoding", full_payload["files"][0])
-        self.assertEqual(set(compact_payload), {"ok", "files"})
+        self.assertEqual(
+            set(compact_payload),
+            {
+                "ok", "partial", "fileCount", "succeededFileCount",
+                "failedFileCount", "files",
+            },
+        )
         self.assertEqual(
             set(compact_payload["files"][0]),
-            {"file", "sha256", "editStrategy"},
+            {"file", "ok", "sha256", "editStrategy"},
         )
         self.assertEqual(
             compact_payload["files"][0]["sha256"],
@@ -731,10 +737,11 @@ class SafeEditMcpTests(unittest.TestCase):
         )
         payload = response["result"]["structuredContent"]
 
-        self.assertTrue(response["result"]["isError"])
-        self.assertEqual(payload["error"]["type"], "hash_mismatch")
-        self.assertIn("serverInstanceId", payload)
-        self.assertIn("recommendedAction", payload)
+        self.assertNotIn("isError", response["result"])
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["files"][0]["ok"])
+        self.assertEqual(payload["files"][0]["error"]["type"], "hash_mismatch")
+        self.assertIn("recommendedAction", payload["files"][0])
         self.assertEqual(
             json.loads(response["result"]["content"][0]["text"]), payload
         )
@@ -784,9 +791,12 @@ class SafeEditMcpTests(unittest.TestCase):
         )
 
         payload = response["result"]["structuredContent"]
-        self.assertTrue(response["result"]["isError"])
-        self.assertEqual(payload["failedFile"]["index"], 1)
-        self.assertEqual(payload["failedFile"]["file"], str(target))
+        self.assertNotIn("isError", response["result"])
+        self.assertTrue(payload["ok"])
+        failed = payload["files"][0]
+        self.assertFalse(failed["ok"])
+        self.assertEqual(failed["failedFile"]["index"], 1)
+        self.assertEqual(failed["failedFile"]["file"], str(target))
 
     def test_raw_structured_transaction_needs_no_base64(self):
         target = self.root / "raw-payload.txt"
@@ -5054,6 +5064,65 @@ class StatReadAndSessionCacheTests(unittest.TestCase):
         self.assertIn("encoding", compact)
         self.assertIn("lineEnding", compact)
         self.assertEqual(compact["content"], "alpha\nbeta\n")
+
+    def test_stat_partial_errors_survive_compact_and_compatibility_output(self):
+        big5 = self.root / "big5.txt"
+        unknown = self.root / "unknown.txt"
+        missing = self.root / "missing.txt"
+        big5.write_bytes("中文測試\r\n".encode("big5"))
+        unknown.write_bytes(b"caf\xe9\r\n")
+        response = _tool_call(
+            "safe_edit_stat",
+            {
+                "files": [
+                    {"file": str(big5), "read": True},
+                    {"file": str(unknown), "read": True},
+                    {"file": str(missing), "read": True},
+                ],
+                "detail": "compact",
+            },
+        )["result"]
+        self.assertNotIn("isError", response)
+        payload = response["structuredContent"]
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["partial"])
+        self.assertEqual(payload["succeededFileCount"], 1)
+        self.assertEqual(payload["failedFileCount"], 2)
+        self.assertEqual(payload["files"][0]["encoding"], "big5")
+        self.assertEqual(payload["files"][0]["content"], "中文測試\r\n")
+        self.assertFalse(payload["files"][1]["ok"])
+        self.assertEqual(
+            payload["files"][1]["error"]["type"], "encoding_error"
+        )
+        self.assertIn("latin-1", payload["files"][1]["suggestedEncodings"])
+        self.assertEqual(
+            payload["files"][2]["error"]["reason"], "target_not_found"
+        )
+        compatibility = json.loads(response["content"][0]["text"])
+        self.assertEqual(len(compatibility["files"]), 3)
+        self.assertEqual(compatibility["files"][1]["error"]["type"], "encoding_error")
+        self.assertEqual(compatibility["files"][2]["error"]["reason"], "target_not_found")
+
+    def test_stat_custom_total_read_budget(self):
+        text = ("x" * 99 + "\n") * 300
+        first = self.root / "budget-first.txt"
+        second = self.root / "budget-second.txt"
+        first.write_bytes(text.encode("utf-8"))
+        second.write_bytes(text.encode("utf-8"))
+        response = _tool_call(
+            "safe_edit_stat",
+            {
+                "files": [
+                    {"file": str(first), "read": True, "startLine": 1, "endLine": 300},
+                    {"file": str(second), "read": True, "startLine": 1, "endLine": 300},
+                ],
+                "totalMaxChars": 65_536,
+                "detail": "compact",
+            },
+        )["result"]["structuredContent"]
+        self.assertEqual(
+            [item["content"] for item in response["files"]], [text, text]
+        )
 
     def test_two_round_edit_with_session_cache_and_encodings(self):
         gbk = self.root / "gbk.txt"

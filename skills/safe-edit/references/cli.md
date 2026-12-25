@@ -43,16 +43,24 @@ python "SAFE_EDIT_SCRIPT" stat-many --request-stdin --json
 ```
 
 The returned `files` array contains each file's `editStrategy` and `sha256`.
-Cache both. The selected strategy is locked for the lifetime of the file; never
-switch editing mechanisms after a command failure.
+Cache both. File access/hash/decoding errors are isolated to their entries; the
+top-level `partial`, `succeededFileCount`, and `failedFileCount` summarize the
+batch, and encoding errors include `suggestedEncodings` when available. Request
+validation errors still reject the whole call. The selected strategy is locked
+for the lifetime of the file; never switch editing mechanisms after a failure.
 
 Object entries in `stat-many` payloads also accept `read: true` with optional
 `startLine`/`endLine` or `aroundPattern`/`contextLines` to include a bounded
 `content` window and `readWindow` from the same snapshot (2000 body characters
-per line with original EOL preserved, 250 lines / 16,384 characters per file by
-default, 500 lines / 32,768 characters with explicit ranges, and a shared 49,152
-character budget). Pass returned hashes explicitly to later CLI calls; separate
-processes do not share hash state.
+per line with original EOL preserved, 1,000 lines / 65,536 characters per file
+by default, 5,000 lines / 262,144 characters with explicit ranges, and a shared
+1,048,576 character budget). Override per-file limits with `maxLines`/`maxChars`
+and the batch limit with top-level `totalMaxChars`; per-file `maxChars` may go
+up to that item's `maxBytes` (50 MiB by default, 128 MiB maximum), and the batch
+budget may go up to 128 MiB characters. Single-file CLI `stat` supports the
+same window through `--read`, `--start-line`, `--end-line`, `--around-pattern`,
+`--context-lines`, `--max-lines`, and `--max-chars`. Pass returned hashes
+explicitly to later CLI calls; separate processes do not share hash state.
 
 For an explicitly requested deletion, pass the returned `sha256` and containing
 workspace root to `remove-file`. Never remove a directory or symbolic link.
@@ -101,6 +109,7 @@ python "SAFE_EDIT_SCRIPT" preflight --file F --json
 
 # Inspect before editing or removing an existing file
 python "SAFE_EDIT_SCRIPT" stat --file F --json
+python "SAFE_EDIT_SCRIPT" stat --file F --read --start-line 1 --end-line 200 --json
 python "SAFE_EDIT_SCRIPT" stat-many --request-stdin --json
 python "SAFE_EDIT_SCRIPT" stat-many --request-file EXISTING_JSON --json
 python "SAFE_EDIT_SCRIPT" stat-many --request-base64 B64 --json

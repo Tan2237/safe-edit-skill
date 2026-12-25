@@ -141,6 +141,7 @@ _STAT_ARGUMENT_KEYS = frozenset(
         "lockTimeout",
         "lockStaleSeconds",
         "detail",
+        "totalMaxChars",
     }
 )
 _STAT_FILE_KEYS = frozenset(
@@ -156,6 +157,8 @@ _STAT_FILE_KEYS = frozenset(
         "endLine",
         "aroundPattern",
         "contextLines",
+        "maxLines",
+        "maxChars",
     }
 )
 _TRANSACTION_ARGUMENT_KEYS = frozenset(
@@ -374,6 +377,8 @@ def _validate_stat_file(item: Any, index: int) -> None:
         "endLine",
         "aroundPattern",
         "contextLines",
+        "maxLines",
+        "maxChars",
     )
     if not read:
         if any(key in item for key in window_keys):
@@ -412,6 +417,18 @@ def _validate_stat_file(item: Any, index: int) -> None:
             raise ToolInputError(
                 f"{label}.contextLines requires aroundPattern"
             )
+    _validate_positive_integer(
+        item, "maxLines", label, core.STAT_READ_MAX_LINES
+    )
+    _validate_positive_integer(
+        item, "maxChars", label, core.STAT_READ_MAX_CHARS
+    )
+    if (
+        "maxChars" in item
+        and "maxBytes" in item
+        and item["maxChars"] > item["maxBytes"]
+    ):
+        raise ToolInputError(f"{label}.maxChars must not exceed maxBytes")
 
 
 def _validate_detail(arguments: Dict[str, Any]) -> None:
@@ -439,6 +456,12 @@ def _validate_stat_arguments(arguments: Dict[str, Any]) -> None:
     _require_non_empty_string(arguments, "encoding", "arguments")
     _validate_positive_integer(
         arguments, "maxBytes", "arguments", MAX_FILE_BYTES
+    )
+    _validate_positive_integer(
+        arguments,
+        "totalMaxChars",
+        "arguments",
+        core.STAT_READ_TOTAL_MAX_CHARS_LIMIT,
     )
 
 
@@ -1491,6 +1514,8 @@ def execute_tool(
             if not isinstance(encoding, str) or not encoding:
                 raise ToolInputError("encoding must be a non-empty string")
             payload["encoding"] = encoding
+        if "totalMaxChars" in arguments:
+            payload["totalMaxChars"] = arguments["totalMaxChars"]
         summary = _run_tool_stage(
             lambda: core.run_stat_many_payload(args, payload),
             failure_stage="stat_execution",
@@ -1853,6 +1878,11 @@ def _compact_compatibility_stat_files(
             )
             if file_path is not None:
                 preview["file"] = file_path
+            if item.get("ok") is False:
+                preview["ok"] = False
+                error = _compact_compatibility_error(item.get("error"))
+                if error is not None:
+                    preview["error"] = error
             sha256 = _bounded_compat_text(item.get("sha256"), 64)
             if sha256 is not None:
                 preview["sha256"] = sha256
@@ -1902,6 +1932,11 @@ def _compact_compatibility_stat_files(
         )
         if file_path is not None:
             preview["file"] = file_path
+        if item.get("ok") is False:
+            preview["ok"] = False
+            error = _compact_compatibility_error(item.get("error"))
+            if error is not None:
+                preview["error"] = error
         sha256 = _bounded_compat_text(item.get("sha256"), 64)
         if sha256 is not None:
             preview["sha256"] = sha256
@@ -1941,10 +1976,25 @@ def _compact_success_result(summary: Dict[str, Any]) -> Dict[str, Any]:
         for item in files:
             if not isinstance(item, dict):
                 continue
+            if item.get("ok") is False:
+                compact_files.append(
+                    _result_fields(
+                        item,
+                        (
+                            "file",
+                            "ok",
+                            "error",
+                            "failureReason",
+                            "suggestedEncodings",
+                            "recommendedAction",
+                        ),
+                    )
+                )
+                continue
             if "readWindow" not in item:
                 compact_files.append(
                     _result_fields(
-                        item, ("file", "sha256", "editStrategy")
+                        item, ("file", "ok", "sha256", "editStrategy")
                     )
                 )
                 continue
@@ -1952,6 +2002,7 @@ def _compact_success_result(summary: Dict[str, Any]) -> Dict[str, Any]:
                 item,
                 (
                     "file",
+                    "ok",
                     "sha256",
                     "editStrategy",
                     "encoding",
@@ -1963,7 +2014,18 @@ def _compact_success_result(summary: Dict[str, Any]) -> Dict[str, Any]:
                 ),
             )
             compact_files.append(entry)
-        return {"ok": summary.get("ok"), "files": compact_files}
+        compact = _result_fields(
+            summary,
+            (
+                "ok",
+                "partial",
+                "fileCount",
+                "succeededFileCount",
+                "failedFileCount",
+            ),
+        )
+        compact["files"] = compact_files
+        return compact
     if command != "transaction" or not isinstance(files, list):
         return summary
 
@@ -2398,6 +2460,21 @@ FILE_ITEM_SCHEMA = {
                         "requires aroundPattern."
                     ),
                 },
+                "maxLines": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": core.STAT_READ_MAX_LINES,
+                    "description": "Per-file read window line limit.",
+                },
+                "maxChars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": core.STAT_READ_MAX_CHARS,
+                    "description": (
+                        "Per-file read window character limit; cannot exceed "
+                        "maxBytes."
+                    ),
+                },
             },
             "required": ["file"],
             "additionalProperties": False,
@@ -2645,7 +2722,8 @@ TOOLS = [
             "endings, editStrategy, and SHA-256 guards for transactions. Set "
             "read: true on object entries to also return a bounded content "
             "window from the same snapshot plus readWindow metadata (raw EOL, "
-            "no line-number prefixes)."
+            "no line-number prefixes). File access/decoding failures are isolated "
+            "to their entries; maxLines/maxChars and totalMaxChars adjust budgets."
         ),
         "inputSchema": {
             "type": "object",
@@ -2663,6 +2741,13 @@ TOOLS = [
                 },
                 "encoding": {"type": "string", "default": "auto"},
                 "detail": RESPONSE_DETAIL_SCHEMA,
+                "totalMaxChars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": core.STAT_READ_TOTAL_MAX_CHARS_LIMIT,
+                    "default": core.STAT_READ_TOTAL_MAX_CHARS,
+                    "description": "Shared character budget across read windows.",
+                },
                 "maxBytes": {
                     "type": "integer",
                     "minimum": 1,

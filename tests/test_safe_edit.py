@@ -2264,13 +2264,72 @@ class SafeEditTests(unittest.TestCase):
         self.assertIn("hasBom", payload)
         self.assertIn("mixedLineEndings", payload)
 
-        # CRLF file should require safe-edit
-        self.assertEqual(payload["editMode"], "required")
-        self.assertIn("crlf", payload["why"])
+        # Current host edit tools preserve pure CRLF.
+        self.assertEqual(payload["editMode"], "builtin")
+        self.assertEqual(payload["editStrategy"], "edit-tool")
+        self.assertNotIn("crlf", payload["why"])
 
         # Should NOT have detailed inspect-only fields
         self.assertNotIn("lineEndingCounts", payload)
         self.assertNotIn("permissionsOctal", payload)
+
+    def test_auto_detects_big5_shift_jis_and_euc_kr(self):
+        samples = (
+            ("big5", "中文測試"),
+            ("shift-jis", "日本語テスト"),
+            ("euc-kr", "한국어테스트"),
+        )
+        for encoding, text in samples:
+            with self.subTest(encoding=encoding):
+                path = self.tmpdir / f"auto-{encoding}.txt"
+                path.write_bytes((text + "\r\n").encode(encoding))
+                result = self.run_tool(
+                    "stat", "--file", path, "--read", "--json"
+                )
+                payload = json.loads(result.stdout)
+                self.assertEqual(payload["encoding"], encoding)
+                self.assertEqual(payload["content"], text + "\r\n")
+
+    def test_encoding_error_includes_suggested_encodings(self):
+        path = self.tmpdir / "legacy-cp1252.txt"
+        path.write_bytes(b"caf\xe9\r\n")
+        result = self.run_tool(
+            "stat", "--file", path, "--json", expect=2
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["error"]["type"], "encoding_error")
+        self.assertEqual(
+            payload["suggestedEncodings"], ["latin-1", "cp1252"]
+        )
+        self.assertEqual(
+            payload["recommendedAction"]["type"], "specify_input_encoding"
+        )
+
+    def test_ambiguous_legacy_bytes_fail_closed(self):
+        path = self.tmpdir / "ambiguous-legacy.bin"
+        path.write_bytes(b"\xa1\xa1")
+        result = self.run_tool(
+            "stat", "--file", path, "--json", expect=2
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["error"]["type"], "encoding_error")
+        self.assertIn("gbk", payload["suggestedEncodings"])
+        self.assertIn("big5", payload["suggestedEncodings"])
+        self.assertIn("latin-1", payload["suggestedEncodings"])
+
+    def test_stat_cli_read_supports_custom_limits(self):
+        path = self.tmpdir / "stat-read.txt"
+        text = "".join(f"row{index:04d}\n" for index in range(600))
+        path.write_bytes(text.encode("utf-8"))
+        result = self.run_tool(
+            "stat", "--file", path, "--read",
+            "--start-line", 1, "--end-line", 600,
+            "--max-lines", 600, "--max-chars", 10_000, "--json",
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["content"], text)
+        self.assertEqual(payload["readWindow"]["endLine"], 600)
+        self.assertNotIn("nextStartLine", payload["readWindow"])
 
     def test_stat_utf8_bom_file(self):
         """Test stat command with UTF-8 BOM file."""
@@ -2281,6 +2340,14 @@ class SafeEditTests(unittest.TestCase):
         
         # Should show UTF-8-BOM encoding
         self.assertIn("Encoding: UTF-8-BOM", result.stdout)
+
+        read_result = self.run_tool(
+            "stat", "--file", path, "--read", "--json"
+        )
+        payload = json.loads(read_result.stdout)
+        self.assertEqual(payload["content"], "content\n")
+        self.assertEqual(payload["editMode"], "builtin")
+        self.assertEqual(payload["editStrategy"], "edit-tool")
 
     def test_stat_gbk_file(self):
         """Test stat command with GBK encoded file."""
@@ -7894,6 +7961,43 @@ value = frozenset({'"', '%', '!', '\\r', '\\n', '`'})"""
             result["files"][1]["sha256"], hashlib.sha256(b"second\n").hexdigest()
         )
 
+    def test_stat_many_isolates_file_errors(self):
+        first = self.tmpdir / "stat-many-ok.txt"
+        second = self.tmpdir / "stat-many-unknown.txt"
+        third = self.tmpdir / "stat-many-also-ok.txt"
+        missing = self.tmpdir / "stat-many-missing.txt"
+        first.write_bytes(b"first\n")
+        second.write_bytes(b"caf\xe9\n")
+        third.write_bytes(b"third\n")
+        request = {
+            "files": [
+                {"file": str(first), "read": True},
+                {"file": str(second), "read": True},
+                {"file": str(missing), "read": True},
+                {"file": str(third), "read": True},
+            ]
+        }
+        result = self.run_tool(
+            "stat-many", "--request-stdin", "--json",
+            input_text=json.dumps(request),
+        )
+        payload = json.loads(result.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["partial"])
+        self.assertEqual(payload["succeededFileCount"], 2)
+        self.assertEqual(payload["failedFileCount"], 2)
+        self.assertEqual(payload["files"][0]["content"], "first\n")
+        self.assertEqual(payload["files"][3]["content"], "third\n")
+        self.assertFalse(payload["files"][1]["ok"])
+        self.assertEqual(
+            payload["files"][1]["error"]["type"], "encoding_error"
+        )
+        self.assertIn("latin-1", payload["files"][1]["suggestedEncodings"])
+        self.assertFalse(payload["files"][2]["ok"])
+        self.assertEqual(
+            payload["files"][2]["error"]["reason"], "target_not_found"
+        )
+
     def test_transaction_edits_and_creates_as_one_request(self):
         existing = self.tmpdir / "existing-transaction.txt"
         created = self.tmpdir / "created-transaction.txt"
@@ -13420,10 +13524,10 @@ class StatReadBudgetTests(unittest.TestCase):
         path.write_bytes(data)
         return path
 
-    def _stat_read(self, items):
+    def _stat_read(self, items, **options):
         parser = self.core.build_parser()
         args = parser.parse_args(["stat-many", "--json"])
-        payload = {"files": items}
+        payload = {"files": items, **options}
         return self.core.run_stat_many_payload(args, payload)["files"]
 
     def test_line_regex_matches_line_count_convention(self):
@@ -13586,24 +13690,69 @@ class StatReadBudgetTests(unittest.TestCase):
 
     def test_per_file_limit_flags_and_continuation(self):
         path = self._write(
-            "many.txt", "".join(f"row{i:04d}\n" for i in range(300))
+            "many.txt", "".join(f"row{i:04d}\n" for i in range(1200))
         )
         default_read = self._stat_read([{"file": str(path), "read": True}])[0]
-        self.assertEqual(default_read["readWindow"]["endLine"], 250)
+        self.assertEqual(default_read["readWindow"]["endLine"], 1000)
         self.assertTrue(default_read["readWindow"]["truncatedByLimit"])
-        self.assertEqual(default_read["readWindow"]["nextStartLine"], 251)
+        self.assertEqual(default_read["readWindow"]["nextStartLine"], 1001)
 
         ranged = self._stat_read(
-            [{"file": str(path), "read": True, "startLine": 1, "endLine": 300}]
+            [{"file": str(path), "read": True, "startLine": 1, "endLine": 1200}]
         )[0]
-        self.assertEqual(ranged["readWindow"]["endLine"], 300)
+        self.assertEqual(ranged["readWindow"]["endLine"], 1200)
         self.assertNotIn("nextStartLine", ranged["readWindow"])
+
+    def test_custom_total_read_budget(self):
+        text = ("x" * 99 + "\n") * 300
+        first = self._write("custom-budget-first.txt", text)
+        second = self._write("custom-budget-second.txt", text)
+        items = [
+            {"file": str(first), "read": True, "startLine": 1, "endLine": 300},
+            {"file": str(second), "read": True, "startLine": 1, "endLine": 300},
+        ]
+        limited = self._stat_read(items, totalMaxChars=49_152)
+        self.assertTrue(
+            any(
+                item["readWindow"].get("truncatedByBudget")
+                for item in limited
+            )
+        )
+        expanded = self._stat_read(items, totalMaxChars=65_536)
+        self.assertEqual([item["content"] for item in expanded], [text, text])
+
+    def test_custom_per_file_read_budget_allocation(self):
+        text = ("x" * 99 + "\n") * 10
+        first = self._write("allocation-first.txt", text)
+        second = self._write("allocation-second.txt", text)
+        items = [
+            {
+                "file": str(first), "read": True,
+                "startLine": 1, "endLine": 10, "maxChars": 600,
+            },
+            {
+                "file": str(second), "read": True,
+                "startLine": 1, "endLine": 10, "maxChars": 200,
+            },
+        ]
+        allocated = self._stat_read(items, totalMaxChars=800)
+        self.assertEqual(len(allocated[0]["content"]), 600)
+        self.assertEqual(len(allocated[1]["content"]), 200)
+        self.assertEqual(allocated[0]["readWindow"]["endLine"], 6)
+        self.assertEqual(allocated[1]["readWindow"]["endLine"], 2)
+
+        spec = self.core._normalize_stat_read_options(
+            {"read": True, "maxChars": 2 * 1024 * 1024},
+            "large-read",
+            3 * 1024 * 1024,
+        )
+        self.assertEqual(spec["maxChars"], 2 * 1024 * 1024)
 
     def test_water_fill_and_budget_allocator_invariants(self):
         core = self.core
         self.assertEqual(core._water_fill([10, 20], 30), [10, 20])
         fair_zero = core._allocate_stat_read_budget(
-            [2047] * 24 + [5000] * 25, ["normal"] * 49
+            [2047] * 24 + [5000] * 25, ["normal"] * 49, 49_152
         )
         self.assertEqual(fair_zero[:24], [2047] * 24)
         self.assertEqual(fair_zero[24:48], [1] * 24)
@@ -13611,13 +13760,15 @@ class StatReadBudgetTests(unittest.TestCase):
         self.assertEqual(sum(fair_zero), 49152)
 
         empty_first = core._allocate_stat_read_budget(
-            [0] * 24 + [5000] * 2, ["empty"] * 24 + ["normal"] * 2
+            [0] * 24 + [5000] * 2,
+            ["empty"] * 24 + ["normal"] * 2,
+            49_152,
         )
         self.assertEqual(empty_first[:24], [0] * 24)
         self.assertGreater(empty_first[24], 0)
 
         recycled = core._allocate_stat_read_budget(
-            [1000] * 24 + [20000], ["normal"] * 25
+            [1000] * 24 + [20000], ["normal"] * 25, 49_152
         )
         self.assertEqual(recycled[:24], [1000] * 24)
         self.assertGreater(recycled[24], 2048)
@@ -13631,9 +13782,9 @@ class StatReadBudgetTests(unittest.TestCase):
             kinds = [
                 rng.choice(["normal", "empty", "nul"]) for _ in range(n)
             ]
-            alloc = core._allocate_stat_read_budget(demands, kinds)
+            alloc = core._allocate_stat_read_budget(demands, kinds, 49_152)
             expected_sum = min(
-                core.STAT_READ_TOTAL_MAX_CHARS,
+                49_152,
                 sum(
                     demands[i]
                     for i in range(n)
@@ -13656,7 +13807,7 @@ class StatReadBudgetTests(unittest.TestCase):
             p = self._write(f"small{i}.txt", text)
             items.append({"file": str(p), "read": True})
             expected_full.append(text)
-        out = self._stat_read(items)
+        out = self._stat_read(items, totalMaxChars=49_152)
         self.assertEqual(out[2]["content"], expected_full[0])
         self.assertEqual(out[3]["content"], expected_full[1])
         self.assertTrue(out[0]["readWindow"].get("truncatedByBudget"))
@@ -13674,7 +13825,7 @@ class StatReadBudgetTests(unittest.TestCase):
         for i in range(24, 49):
             p = self._write(f"c1b{i}.txt", ("c" * 99 + "\n") * 50)
             c1_items.append({"file": str(p), "read": True})
-        c1_out = self._stat_read(c1_items)
+        c1_out = self._stat_read(c1_items, totalMaxChars=49_152)
         for i in range(24):
             self.assertEqual(len(c1_out[i]["content"]), 2047)
             self.assertEqual(c1_out[i]["readWindow"]["endLine"], 2)
@@ -13866,6 +14017,9 @@ class StatReadBudgetTests(unittest.TestCase):
             {"file": str(path), "read": True, "startLine": True, "endLine": 2},
             {"file": str(path), "read": True, "contextLines": -1, "aroundPattern": "one"},
             {"file": str(path), "read": True, "aroundPattern": "a\nb"},
+            {"file": str(path), "read": True, "maxLines": 0},
+            {"file": str(path), "read": True, "maxChars": True},
+            {"file": str(path), "read": True, "maxBytes": 4, "maxChars": 5},
         ]
         for item in invalid_items:
             with self.assertRaises(self.core.SafeEditError, msg=repr(item)):

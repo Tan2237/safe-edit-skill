@@ -17,6 +17,7 @@ rules in `SKILL.md` still apply.
 CLI `stat-many` object items accept `read: true` to return a text window and
 `sha256` from the same file snapshot. String paths mean `read: false`. Use one
 entry per file; merge disjoint windows into a wider range or use separate calls.
+Single-file `stat --read` accepts corresponding dashed CLI options.
 
 - `startLine` and `endLine` are positive, 1-based, inclusive, required together,
   and mutually exclusive with `aroundPattern`.
@@ -25,17 +26,22 @@ entry per file; merge disjoint windows into a wider range or use separate calls.
 - `content` preserves raw CRLF/LF/CR without line-number prefixes.
 - A line body is capped at 2,000 characters without splitting its EOL. Never use
   a truncated line or text crossing its cut as `old`; `hasTruncatedLines` marks it.
-- Default per-file limits are 250 lines and 16,384 characters; explicit ranges
-  allow 500 lines and 32,768 characters. `nextStartLine` continues capped output.
-- All files share 49,152 characters. Budget cuts use whole lines and set
-  `truncatedByBudget`; a window with no complete line omits `content` and sets
-  `contentOmittedByBudget`.
+- Default per-file limits are 1,000 lines and 65,536 characters; explicit ranges
+  allow 5,000 lines and 262,144 characters. `maxLines` (up to 1,000,000) and
+  `maxChars` (up to the item's `maxBytes`, 50 MiB by default and 128 MiB maximum)
+  override them. `nextStartLine` continues capped output.
+- All files share 1,048,576 characters by default; top-level `totalMaxChars`
+  allows up to 128 MiB characters. Assign different per-file `maxChars` values to
+  distribute the total. Budget cuts use whole lines and set `truncatedByBudget`;
+  a window with no complete line omits `content` and sets `contentOmittedByBudget`.
 - Empty windows return `content: ""`. A non-empty window containing NUL omits
   content with `readWindow.omittedReason: "nul-bytes"`. Hashes remain valid.
 
 `readWindow` reports `startLine`, `requestedEndLine`, `totalLines`, and
 `hasTruncatedLines`, plus outcome fields such as `endLine`, `nextStartLine`,
-`matchLine`, `matchCount`, `patternNotFound`, and truncation markers.
+`matchLine`, `matchCount`, `patternNotFound`, and truncation markers. File-level
+failures return `ok: false` and `error` in their own entries without discarding
+successful siblings; inspect top-level `partial` and file counts.
 
 ## Prepared plans
 

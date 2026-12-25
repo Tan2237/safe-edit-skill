@@ -1048,7 +1048,7 @@ def add_mcp_cases(results: List[Dict[str, Any]], temp_dir: Path, args: Any) -> N
 
         def validate_read_default(value: tuple) -> None:
             item = value[0]["files"][0]
-            if item.get("content", "").count("\n") != 250:
+            if item.get("content", "").count("\n") != se.STAT_READ_DEFAULT_MAX_LINES:
                 raise AssertionError(item)
 
         def validate_read_range(value: tuple) -> None:

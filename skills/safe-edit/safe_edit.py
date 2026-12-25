@@ -200,6 +200,8 @@ ENCODING_CODECS = {
     "gbk": "gbk",
     "shift-jis": "cp932",
     "big5": "big5",
+    "euc-kr": "euc-kr",
+    "cp1252": "cp1252",
     "latin-1": "latin-1",
     "utf-16-le": "utf-16-le",
     "utf-16-be": "utf-16-be",
@@ -229,6 +231,7 @@ _DIAGNOSTIC_ATTRS = (
     "_diagnostic_auto_match_exhausted",
     "_diagnostic_dry_run",
     "_diagnostic_error_type",
+    "_suggested_encodings",
     "_diagnostic_failure_stage",
     "_diagnostic_context_field",
     "_diagnostic_context_value",
@@ -378,7 +381,7 @@ def classify_error_type(message: str) -> str:
         return "match_ambiguous"
     if ("expected" in msg and "occurrence" in msg) or ("expected" in msg and "match" in msg and "found" in msg):
         return "match_count_mismatch"
-    if "decode" in msg or "failed to encode" in msg or "unable to auto-detect encoding" in msg or "bom" in msg or "unsupported encoding" in msg:
+    if "decode" in msg or "failed to encode" in msg or "auto-detect encoding" in msg or "bom" in msg or "unsupported encoding" in msg:
         return "encoding_error"
     if ("file not found" in msg or "file already exists" in msg
             or "not a regular" in msg or "symlink" in msg
@@ -1160,6 +1163,15 @@ def build_error_payload(
             error_obj["recommendedAction"] = {
                 "type": "inspect_existing_path",
                 "confidence": 0.9,
+            }
+
+    if error_type == "encoding_error":
+        suggestions = getattr(exc, "_suggested_encodings", None)
+        if isinstance(suggestions, (list, tuple)) and suggestions:
+            error_obj["suggestedEncodings"] = list(suggestions)
+            error_obj["recommendedAction"] = {
+                "type": "specify_input_encoding",
+                "confidence": 0.85,
             }
 
     # Hint when an edit or stat target does not exist
@@ -2650,6 +2662,74 @@ def _decode_gbk_with_conflict_markers(data: bytes) -> Optional[str]:
     return "".join(chunks)
 
 
+_LEGACY_AUTO_ENCODINGS = ("gbk", "big5", "shift-jis", "euc-kr")
+_LEGACY_COMMON_CJK = frozenset(
+    "的一是不了人我在有他這这為为之大來来以個个中國国上們们到說说和地也時时"
+    "子道出而要於于就下得可你年生自會会后對对著着事其裡里所去行過过家用發发"
+    "天如然作方成者多日都三小軍军二無无同麼么經经法當当起與与好看學学進进種种"
+    "將将還还分此心前面又定見见只主沒没公從从中文測测試试目標标簡简體体檔档"
+    "案內内容問題题開始始結结束束現现實实應应該该長长點点開关關门門間间動动机"
+    "電电腦脑數数據据資资料訊讯員员編编碼码錯错誤误結果果選选擇择確确認认"
+    "已經经改末尾啊"
+)
+
+
+def _legacy_encoding_score(name: str, text: str) -> int:
+    score = 0
+    for char in text:
+        code = ord(char)
+        if code < 128 or char.isspace():
+            continue
+        if char in _LEGACY_COMMON_CJK:
+            score += 5
+        if (
+            0x3400 <= code <= 0x4DBF
+            or 0x4E00 <= code <= 0x9FFF
+            or 0xF900 <= code <= 0xFAFF
+        ):
+            score += 1
+        elif 0xFF61 <= code <= 0xFF9F:
+            score += 1 if name == "shift-jis" else -12
+        elif 0x3040 <= code <= 0x30FF:
+            score += 3 if name == "shift-jis" else -12
+        elif 0xAC00 <= code <= 0xD7AF or 0x1100 <= code <= 0x11FF:
+            score += 4 if name == "euc-kr" else -12
+        elif 0xE000 <= code <= 0xF8FF or not char.isprintable():
+            score -= 16
+        elif not (0x2000 <= code <= 0x206F or 0xFF00 <= code <= 0xFFEF):
+            score -= 2
+    return score
+
+
+def _legacy_decoding_candidates(data: bytes) -> List[Tuple[str, str, int]]:
+    candidates: List[Tuple[str, str, int]] = []
+    for name in _LEGACY_AUTO_ENCODINGS:
+        try:
+            text = data.decode(ENCODING_CODECS[name], errors="strict")
+        except UnicodeDecodeError:
+            continue
+        candidates.append((name, text, _legacy_encoding_score(name, text)))
+    return candidates
+
+
+def _encoding_suggestions(candidates: List[Tuple[str, str, int]]) -> List[str]:
+    ranked = sorted(candidates, key=lambda item: item[2], reverse=True)
+    suggestions = [item[0] for item in ranked]
+    suggestions.extend(("latin-1", "cp1252"))
+    return suggestions
+
+
+def _fail_auto_encoding(candidates: List[Tuple[str, str, int]]) -> None:
+    suggestions = _encoding_suggestions(candidates)
+    exc = SafeEditError(
+        "unable to confidently auto-detect encoding; use inputEncoding "
+        "(--encoding) with one of suggestedEncodings, or latin-1 for "
+        "byte-preserving edits"
+    )
+    setattr(exc, "_suggested_encodings", suggestions)
+    raise exc
+
+
 def detect_and_decode(
     data: bytes,
     requested: str,
@@ -2657,7 +2737,12 @@ def detect_and_decode(
     requested = normalize_encoding(requested)
     if requested != "auto":
         info = make_encoding_info(requested, data)
-        return info, strict_decode(data, info)
+        try:
+            return info, strict_decode(data, info)
+        except SafeEditError as exc:
+            candidates = _legacy_decoding_candidates(data)
+            setattr(exc, "_suggested_encodings", _encoding_suggestions(candidates))
+            raise
 
     if data.startswith(codecs.BOM_UTF8):
         info = EncodingInfo("utf-8-bom", "utf-8", codecs.BOM_UTF8)
@@ -2684,22 +2769,21 @@ def detect_and_decode(
     except UnicodeDecodeError:
         pass
 
-    try:
-        text = data.decode("gbk", errors="strict")
-        return EncodingInfo("gbk", "gbk"), text
-    except UnicodeDecodeError as exc:
+    candidates = _legacy_decoding_candidates(data)
+    if not any(item[0] == "gbk" for item in candidates):
         mixed_text = _decode_gbk_with_conflict_markers(data)
         if mixed_text is not None:
             return (
                 EncodingInfo("gbk", "gbk", b"", "surrogateescape"),
                 mixed_text,
             )
-        fail(
-            "unable to auto-detect encoding as UTF-8, UTF-8 BOM, "
-            "UTF-16 BOM/raw, or GBK; use inputEncoding (--encoding) to "
-            "override source decoding, or latin-1 for byte-preserving edits "
-            f"of mixed-encoding files ({exc})"
-        )
+    if not candidates:
+        _fail_auto_encoding(candidates)
+    ranked = sorted(candidates, key=lambda item: item[2], reverse=True)
+    if len(ranked) > 1 and ranked[0][2] - ranked[1][2] < 4:
+        _fail_auto_encoding(candidates)
+    name, text, _score = ranked[0]
+    return EncodingInfo(name, ENCODING_CODECS[name]), text
 
 
 def detect_encoding(data: bytes, requested: str) -> EncodingInfo:
@@ -6938,21 +7022,17 @@ def _compute_edit_plan(encoding: EncodingInfo, text: str, path: Path,
         }
 
     editMode levels:
-        builtin     → host-provided built-in file-editing tool OK (tool name may vary; plain UTF-8 LF, no BOM, small file)
+        builtin     → host built-in edit OK (UTF-8 with optional BOM, LF/CRLF, small file)
         recommended → safe-edit preferred (large file, structured format, etc.)
-        required    → safe-edit mandatory (non-UTF8, BOM, CRLF, mixed EOL)
+        required    → safe-edit mandatory (non-UTF8, CR-only, mixed EOL)
     """
     why: List[str] = []
     mode = "builtin"
 
     # Check encoding — required level
-    is_plain_utf8 = encoding.name == "utf-8" and not encoding.bom
-    if not is_plain_utf8:
+    if encoding.name not in ("utf-8", "utf-8-bom"):
         mode = "required"
-        if encoding.bom:
-            why.append("bom")
-        if encoding.name not in ("utf-8", "utf-8-bom"):
-            why.append(f"encoding_{encoding.name}")
+        why.append(f"encoding_{encoding.name}")
     if encoding.errors != "strict":
         mode = "required"
         why.append("mixed_encoding")
@@ -6961,10 +7041,7 @@ def _compute_edit_plan(encoding: EncodingInfo, text: str, path: Path,
     if newline_style is None:
         newline_style, _counts, _mixed = detect_line_ending(text)
         mixed = _mixed
-    if newline_style == "crlf":
-        mode = "required"
-        why.append("crlf")
-    elif newline_style == "cr":
+    if newline_style == "cr":
         mode = "required"
         why.append("cr")
     if mixed:
@@ -7737,15 +7814,15 @@ def run_preflight(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 STAT_READ_LINE_MAX_CHARS = 2000
-STAT_READ_DEFAULT_MAX_LINES = 250
-STAT_READ_DEFAULT_MAX_CHARS = 16 * 1024
-STAT_READ_RANGE_MAX_LINES = 500
-STAT_READ_RANGE_MAX_CHARS = 32 * 1024
-STAT_READ_TOTAL_MAX_CHARS = 48 * 1024
+STAT_READ_DEFAULT_MAX_LINES = 1_000
+STAT_READ_DEFAULT_MAX_CHARS = 64 * 1024
+STAT_READ_RANGE_MAX_LINES = 5_000
+STAT_READ_RANGE_MAX_CHARS = 256 * 1024
+STAT_READ_TOTAL_MAX_CHARS = 1024 * 1024
+STAT_READ_MAX_LINES = 1_000_000
+STAT_READ_MAX_CHARS = 128 * 1024 * 1024
+STAT_READ_TOTAL_MAX_CHARS_LIMIT = 128 * 1024 * 1024
 STAT_READ_MIN_GUARANTEE_CHARS = 2 * 1024
-STAT_READ_GUARANTEE_MAX_FILES = (
-    STAT_READ_TOTAL_MAX_CHARS // STAT_READ_MIN_GUARANTEE_CHARS
-)
 _STAT_READ_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 
 
@@ -7757,8 +7834,18 @@ def _split_line_eol(line: str) -> Tuple[str, str]:
     return line, ""
 
 
+def _validate_stat_read_limit(value: Any, label: str, maximum: int) -> int:
+    if type(value) is not int or value < 1:
+        fail(f"{label} must be a positive integer")
+    if value > maximum:
+        fail(f"{label} must be at most {maximum}")
+    return value
+
+
 def _normalize_stat_read_options(
-    options: Dict[str, Any], label: str
+    options: Dict[str, Any],
+    label: str,
+    max_bytes: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     read = options.get("read", False)
     if not isinstance(read, bool):
@@ -7768,6 +7855,8 @@ def _normalize_stat_read_options(
         "endLine",
         "aroundPattern",
         "contextLines",
+        "maxLines",
+        "maxChars",
     )
     if not read:
         if any(key in options for key in window_keys):
@@ -7807,11 +7896,26 @@ def _normalize_stat_read_options(
         ):
             fail(f"{label}.contextLines must be a non-negative integer")
 
+    max_lines = options.get("maxLines")
+    if max_lines is not None:
+        max_lines = _validate_stat_read_limit(
+            max_lines, f"{label}.maxLines", STAT_READ_MAX_LINES
+        )
+    max_chars = options.get("maxChars")
+    if max_chars is not None:
+        max_chars = _validate_stat_read_limit(
+            max_chars, f"{label}.maxChars", STAT_READ_MAX_CHARS
+        )
+        if max_bytes is not None and max_chars > max_bytes:
+            fail(f"{label}.maxChars must not exceed maxBytes")
+
     return {
         "startLine": options.get("startLine") if has_start else None,
         "endLine": options.get("endLine") if has_end else None,
         "aroundPattern": options.get("aroundPattern") if has_pattern else None,
         "contextLines": options.get("contextLines", 40),
+        "maxLines": max_lines,
+        "maxChars": max_chars,
         "explicitRange": has_start,
     }
 
@@ -8077,6 +8181,8 @@ def _stat_read_window_draft(
     else:
         max_lines = STAT_READ_DEFAULT_MAX_LINES
         max_chars = STAT_READ_DEFAULT_MAX_CHARS
+    max_lines = read_spec.get("maxLines") or max_lines
+    max_chars = read_spec.get("maxChars") or max_chars
 
     window_total = end - start + 1
     kept_limit = min(window_total, max_lines)
@@ -8174,7 +8280,9 @@ def _water_fill(demands_sub: List[int], budget: int) -> List[int]:
 
 
 def _allocate_stat_read_budget(
-    demands: List[int], kinds: List[str]
+    demands: List[int],
+    kinds: List[str],
+    total_max_chars: int = STAT_READ_TOTAL_MAX_CHARS,
 ) -> List[int]:
     alloc = [0] * len(demands)
     eligible = [
@@ -8185,26 +8293,27 @@ def _allocate_stat_read_budget(
     if not eligible:
         return alloc
     total_demand = sum(demands[i] for i in eligible)
-    if total_demand <= STAT_READ_TOTAL_MAX_CHARS:
+    if total_demand <= total_max_chars:
         for i in eligible:
             alloc[i] = demands[i]
         return alloc
 
-    if len(eligible) <= STAT_READ_GUARANTEE_MAX_FILES:
+    guarantee_max_files = total_max_chars // STAT_READ_MIN_GUARANTEE_CHARS
+    if len(eligible) <= guarantee_max_files:
         filled = _water_fill(
             [demands[i] for i in eligible],
-            STAT_READ_TOTAL_MAX_CHARS,
+            total_max_chars,
         )
         for position, index in enumerate(eligible):
             alloc[index] = filled[position]
         return alloc
 
     guarantee = [0] * len(demands)
-    for index in eligible[:STAT_READ_GUARANTEE_MAX_FILES]:
+    for index in eligible[:guarantee_max_files]:
         guarantee[index] = min(
             demands[index], STAT_READ_MIN_GUARANTEE_CHARS
         )
-    remaining = STAT_READ_TOTAL_MAX_CHARS - sum(guarantee)
+    remaining = total_max_chars - sum(guarantee)
     unsat = [
         index
         for index in eligible
@@ -8279,7 +8388,10 @@ def _finalize_stat_read(
     return {"content": "".join(kept), "readWindow": window}
 
 
-def _apply_stat_read_drafts(results: List[Dict[str, Any]]) -> None:
+def _apply_stat_read_drafts(
+    results: List[Dict[str, Any]],
+    total_max_chars: int = STAT_READ_TOTAL_MAX_CHARS,
+) -> None:
     drafts = [
         item.get("_readDraft")
         for item in results
@@ -8295,7 +8407,9 @@ def _apply_stat_read_drafts(results: List[Dict[str, Any]]) -> None:
         draft["kind"] if isinstance(draft, dict) else "none"
         for draft in drafts
     ]
-    allocations = _allocate_stat_read_budget(demands, kinds)
+    allocations = _allocate_stat_read_budget(
+        demands, kinds, total_max_chars
+    )
     for index, item in enumerate(results):
         draft = item.pop("_readDraft", None)
         if draft is not None:
@@ -8320,6 +8434,12 @@ def run_stat_many_payload(
     results: List[Dict[str, Any]] = []
     identities: Set[str] = set()
     default_encoding = str(payload.get("encoding", args.encoding))
+    total_max_chars = payload.get("totalMaxChars", STAT_READ_TOTAL_MAX_CHARS)
+    total_max_chars = _validate_stat_read_limit(
+        total_max_chars,
+        "stat-many totalMaxChars",
+        STAT_READ_TOTAL_MAX_CHARS_LIMIT,
+    )
 
     for index, item in enumerate(items, start=1):
         if isinstance(item, str):
@@ -8354,8 +8474,11 @@ def run_stat_many_payload(
         else:
             child.max_bytes = args.max_bytes
         child._fs_capability_cache = capability_cache
+        child._stat_many_item = True
         child._stat_read = _normalize_stat_read_options(
-            options, f"stat-many file request {index}"
+            options,
+            f"stat-many file request {index}",
+            child.max_bytes,
         )
         try:
             results.append(run(child))
@@ -8363,9 +8486,14 @@ def run_stat_many_payload(
             setattr(exc, "_diagnostic_file_index", index)
             setattr(exc, "_diagnostic_file", file_value)
             setattr(exc, "_diagnostic_command", "stat-many")
-            raise
+            results.append(
+                build_error_payload(
+                    exc, file_path=file_value, command="stat"
+                )
+            )
 
-    _apply_stat_read_drafts(results)
+    _apply_stat_read_drafts(results, total_max_chars)
+    failed_count = sum(1 for item in results if not item.get("ok", False))
 
     return {
         "ok": True,
@@ -8373,6 +8501,9 @@ def run_stat_many_payload(
         "file": None,
         "files": results,
         "fileCount": len(results),
+        "succeededFileCount": len(results) - failed_count,
+        "failedFileCount": failed_count,
+        "partial": 0 < failed_count < len(results),
         "dryRun": True,
         "written": False,
         "skipped": True,
@@ -12535,12 +12666,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--encoding",
         default="auto",
-        help="input decoding: auto, utf-8, utf-8-bom, gbk, shift-jis, big5, latin-1, utf-16-le, utf-16-be",
+        help="input decoding: auto, utf-8, utf-8-bom, gbk, shift-jis, big5, euc-kr, cp1252, latin-1, utf-16-le, utf-16-be",
     )
     parser.add_argument(
         "--to-encoding",
         default="preserve",
-        help="output encoding: preserve, utf-8, utf-8-bom, gbk, shift-jis, big5, latin-1, utf-16-le, utf-16-be",
+        help="output encoding: preserve, utf-8, utf-8-bom, gbk, shift-jis, big5, euc-kr, cp1252, latin-1, utf-16-le, utf-16-be",
     )
     parser.add_argument("--to-line-ending", choices=("preserve", "lf", "crlf", "cr"), default="preserve")
     parser.add_argument("--final-newline", choices=("preserve", "ensure", "strip"), default="preserve")
@@ -12664,6 +12795,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--request-base64',
                         help='URL-safe or standard Base64 containing a UTF-8 structured request')
     parser.add_argument('--request-stdin', action='store_true')
+    parser.add_argument('--read', action='store_true')
+    parser.add_argument('--start-line', type=int)
+    parser.add_argument('--end-line', type=int)
+    parser.add_argument('--around-pattern')
+    parser.add_argument('--context-lines', type=int)
+    parser.add_argument('--max-lines', type=int)
+    parser.add_argument('--max-chars', type=int)
     return parser
 
 
@@ -12954,7 +13092,25 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         stat_result = stat_target(
             path, original, encoding, text, capability
         )
-        read_spec = getattr(args, "_stat_read", None)
+        if not hasattr(args, "_stat_read"):
+            cli_read_options: Dict[str, Any] = {
+                "read": getattr(args, "read", False),
+            }
+            for option_name, argument_name in (
+                ("startLine", "start_line"),
+                ("endLine", "end_line"),
+                ("aroundPattern", "around_pattern"),
+                ("contextLines", "context_lines"),
+                ("maxLines", "max_lines"),
+                ("maxChars", "max_chars"),
+            ):
+                value = getattr(args, argument_name, None)
+                if value is not None:
+                    cli_read_options[option_name] = value
+            args._stat_read = _normalize_stat_read_options(
+                cli_read_options, "stat", args.max_bytes
+            )
+        read_spec = args._stat_read
         if read_spec is not None:
             stat_result["_readDraft"] = _stat_read_window_draft(
                 text,
@@ -12963,6 +13119,11 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 stat_result["lineEnding"],
                 stat_result["mixedLineEndings"],
             )
+            if not getattr(args, "_stat_many_item", False):
+                _apply_stat_read_drafts(
+                    [stat_result],
+                    read_spec.get("maxChars") or STAT_READ_TOTAL_MAX_CHARS,
+                )
         return stat_result
 
     # Sandbox capability detection
@@ -13214,6 +13375,11 @@ def emit_summary(summary: Dict[str, Any], as_json: bool) -> None:
         print(f"Line endings: {summary['lineEnding'].upper()}")
         print(f"Size: {size_str}")
         print(f"Lines: {summary['lineCount']}")
+        if "content" in summary:
+            print("Content:")
+            sys.stdout.write(summary["content"])
+            if summary["content"] and not summary["content"].endswith(("\n", "\r")):
+                print()
         return
     if summary.get("command") == "remove-file":
         action = "Would remove" if summary["dryRun"] else "Removed"
