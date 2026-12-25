@@ -73,7 +73,11 @@ _SESSION_HASH_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 
 
 class ToolInputError(Exception):
-    pass
+    def __init__(
+        self, message: str, *, hint: Optional[str] = None
+    ) -> None:
+        super().__init__(message)
+        self.hint = hint
 
 
 class ToolExecutionError(Exception):
@@ -260,6 +264,11 @@ _TRANSACTION_OPERATION_REQUIRED_KEYS = {
     "delete-lines": (),
     "replace-lines": ("text",),
 }
+_TOP_LEVEL_FIELDS_BY_TOOL = {
+    "safe_edit_preflight": tuple(sorted(_PREFLIGHT_ARGUMENT_KEYS)),
+    "safe_edit_stat": tuple(sorted(_STAT_ARGUMENT_KEYS)),
+    "safe_edit_transaction": tuple(sorted(_TRANSACTION_ARGUMENT_KEYS)),
+}
 
 
 PARSER = core.build_parser()
@@ -286,19 +295,126 @@ def _require_arguments(value: Any) -> Dict[str, Any]:
 def _require_files(arguments: Dict[str, Any]) -> List[Any]:
     files = arguments.get("files")
     if not isinstance(files, list) or not files:
-        raise ToolInputError("files must be a non-empty array")
+        raise ToolInputError(
+            "files must be a non-empty array",
+            hint=(
+                'Pass a top-level files array: ["path"] or '
+                '[{"file":"path", ...}]. Use safe_edit_stat for read-only '
+                "inspection; use files[i].operations for edits."
+            ),
+        )
     if len(files) > MAX_FILES:
         raise ToolInputError(f"files must contain at most {MAX_FILES} items")
     return files
 
 
+def _operation_field_names() -> FrozenSet[str]:
+    return frozenset().union(*_TRANSACTION_OPERATION_KEYS.values())
+
+
+def _unknown_field_hint(
+    unknown: List[str],
+    allowed: FrozenSet[str],
+    scope: str,
+    op: Optional[str] = None,
+) -> Optional[str]:
+    names = set(unknown)
+    if scope == "transaction_top":
+        if "operations" in names:
+            return (
+                "operations belongs inside files[i], not at the top level: "
+                'pass {"files":[{"file":"...","operations":[{"op":"edit",'
+                '"old":"...","new":"..."}]}]}. Run safe_edit_stat first for '
+                "expectedSha256."
+            )
+        if names & {"path", "paths"}:
+            return (
+                'Use files: ["path"] or files: [{"file":"path"}]; run '
+                "safe_edit_stat first for expectedSha256."
+            )
+        if names & {
+            "oldString",
+            "newString",
+            "old_string",
+            "new_string",
+            "kind",
+            "edits",
+        }:
+            return (
+                'Use files[i].operations[j] entries such as {"op":"edit",'
+                '"old":"...","new":"..."}; use old/new rather than '
+                "oldString/newString."
+            )
+        if "read" in names:
+            return (
+                "read is a safe_edit_stat per-file option, not a transaction "
+                'field: use safe_edit_stat(files:[{"file":"...","read":true}]) '
+                "first, then pass expectedSha256 here."
+            )
+        return "Allowed top-level fields: " + ", ".join(sorted(allowed))
+    if scope == "transaction_file":
+        if "read" in names:
+            return (
+                "read belongs to safe_edit_stat, not safe_edit_transaction: "
+                'safe_edit_stat(files:[{"file":"...","read":true}]).'
+            )
+        if names & (_operation_field_names() - {"op"}):
+            return (
+                "Put operation fields inside files[i].operations entries, e.g. "
+                '{"op":"edit","old":"...","new":"..."} or '
+                '{"op":"append","text":"..."}.'
+            )
+        if names & {"path", "paths"}:
+            return 'Use "file": "path" inside each files item.'
+        return "Allowed file fields: " + ", ".join(sorted(allowed))
+    if scope == "transaction_operation":
+        if op in _TRANSACTION_OPERATION_KEYS:
+            allowed_text = ", ".join(sorted(_TRANSACTION_OPERATION_KEYS[op]))
+            required = _TRANSACTION_OPERATION_REQUIRED_KEYS.get(op, ())
+            required_text = ", ".join(required) if required else "none"
+            return (
+                f"Allowed fields for op {op!r}: {allowed_text}. Required: "
+                f"{required_text}. Use old/new (not oldString/newString) and "
+                "keep operations inside files[i].operations."
+            )
+        return "Allowed operation fields: " + ", ".join(sorted(allowed))
+    if scope == "stat_top":
+        if names & {"path", "paths"}:
+            return 'Use files: ["path"] or files: [{"file":"path"}].'
+        if "read" in names:
+            return (
+                'read is a per-file option: use files: [{"file":"path",'
+                '"read":true}].'
+            )
+        if names & {"oldString", "newString", "kind", "edits"}:
+            return "safe_edit_stat only inspects files; use safe_edit_transaction for edits."
+        return "Allowed top-level fields: " + ", ".join(sorted(allowed))
+    if scope == "stat_file":
+        if "path" in names:
+            return 'Use "file": "path" inside each files item.'
+        if names & {"oldString", "newString", "kind", "edits"}:
+            return "safe_edit_stat does not accept edit fields; use safe_edit_transaction."
+        return "Allowed file fields: " + ", ".join(sorted(allowed))
+    if scope == "preflight":
+        return 'safe_edit_preflight accepts only the optional "file" field.'
+    if allowed:
+        return "Allowed fields here: " + ", ".join(sorted(allowed))
+    return None
+
+
 def _reject_unknown_keys(
-    value: Dict[str, Any], allowed: frozenset, label: str
+    value: Dict[str, Any],
+    allowed: frozenset,
+    label: str,
+    *,
+    scope: str = "generic",
+    op: Optional[str] = None,
 ) -> None:
     unknown = sorted(str(key) for key in set(value) - allowed)
     if unknown:
         raise ToolInputError(
-            f"{label} contains unknown field(s): {', '.join(unknown)}"
+            f"{label} contains unknown field(s): {', '.join(unknown)}",
+            hint=_unknown_field_hint(unknown, allowed, scope, op),
         )
 
 
@@ -349,7 +465,9 @@ def _validate_positive_integer(
 
 
 def _validate_preflight_arguments(arguments: Dict[str, Any]) -> None:
-    _reject_unknown_keys(arguments, _PREFLIGHT_ARGUMENT_KEYS, "arguments")
+    _reject_unknown_keys(
+        arguments, _PREFLIGHT_ARGUMENT_KEYS, "arguments", scope="preflight"
+    )
     _require_non_empty_string(arguments, "file", "arguments")
 
 
@@ -361,7 +479,7 @@ def _validate_stat_file(item: Any, index: int) -> None:
         return
     if not isinstance(item, dict):
         raise ToolInputError(f"{label} must be a string or object")
-    _reject_unknown_keys(item, _STAT_FILE_KEYS, label)
+    _reject_unknown_keys(item, _STAT_FILE_KEYS, label, scope="stat_file")
     _require_non_empty_string(item, "file", label, required=True)
     _require_non_empty_string(item, "encoding", label)
     _require_non_empty_string(item, "inputEncoding", label)
@@ -437,7 +555,9 @@ def _validate_detail(arguments: Dict[str, Any]) -> None:
 
 
 def _validate_stat_arguments(arguments: Dict[str, Any]) -> None:
-    _reject_unknown_keys(arguments, _STAT_ARGUMENT_KEYS, "arguments")
+    _reject_unknown_keys(
+        arguments, _STAT_ARGUMENT_KEYS, "arguments", scope="stat_top"
+    )
     _validate_detail(arguments)
     files = _require_files(arguments)
     seen_files: Dict[str, int] = {}
@@ -474,12 +594,33 @@ def _validate_transaction_operation(
     _require_non_empty_string(operation, "op", label, required=True)
     op = operation["op"]
     if op not in _TRANSACTION_OPERATION_KEYS:
-        raise ToolInputError(f"{label}.op has unsupported operation: {op}")
-    _reject_unknown_keys(operation, _TRANSACTION_OPERATION_KEYS[op], label)
+        raise ToolInputError(
+            f"{label}.op has unsupported operation: {op}",
+            hint=(
+                "op must be one of: "
+                + ", ".join(sorted(_TRANSACTION_OPERATION_KEYS))
+                + "."
+            ),
+        )
+    _reject_unknown_keys(
+        operation,
+        _TRANSACTION_OPERATION_KEYS[op],
+        label,
+        scope="transaction_operation",
+        op=op,
+    )
 
     for key in _TRANSACTION_OPERATION_REQUIRED_KEYS[op]:
         if key not in operation:
-            raise ToolInputError(f"{label}.{key} is required")
+            required = _TRANSACTION_OPERATION_REQUIRED_KEYS[op]
+            hint = None
+            if required:
+                hint = (
+                    f"op {op!r} requires: {', '.join(required)}. Use field "
+                    "names old/new, pattern/replacement, line/text, "
+                    "start/end, or anchor_pattern (not oldString/newString)."
+                )
+            raise ToolInputError(f"{label}.{key} is required", hint=hint)
     for key in (
         "old",
         "new",
@@ -545,7 +686,9 @@ def _validate_transaction_file(
     label = f"files[{index}]"
     if not isinstance(item, dict):
         raise ToolInputError(f"{label} must be an object")
-    _reject_unknown_keys(item, _TRANSACTION_FILE_KEYS, label)
+    _reject_unknown_keys(
+        item, _TRANSACTION_FILE_KEYS, label, scope="transaction_file"
+    )
     _require_non_empty_string(item, "file", label, required=True)
     for key in ("encoding", "inputEncoding"):
         _require_non_empty_string(item, key, label)
@@ -595,7 +738,15 @@ def _validate_transaction_file(
             action = "edit"
         else:
             raise ToolInputError(
-                f"{label} requires text for create or operations for edit"
+                f"{label} requires text for create or operations for edit",
+                hint=(
+                    'Create as {"file":"...","action":"create","text":"...",'
+                    '"encoding":"utf-8","lineEnding":"lf"}; edit as '
+                    '{"file":"...","action":"edit","expectedSha256":"...",'
+                    '"operations":[{"op":"edit","old":"...","new":"..."}]}. '
+                    "Put operation fields inside files[i].operations[j], not "
+                    "oldString/newString on the file item."
+                ),
             )
 
     if action == "create":
@@ -695,6 +846,7 @@ def _normalize_transaction_arguments(
         arguments,
         _TRANSACTION_ARGUMENT_KEYS | _TRANSACTION_FILE_KEYS,
         "arguments",
+        scope="transaction_top",
     )
     normalized = {
         key: value
@@ -716,7 +868,10 @@ def _validate_transaction_arguments(
     require_expected_sha256: bool = True,
 ) -> None:
     _reject_unknown_keys(
-        arguments, _TRANSACTION_ARGUMENT_KEYS, "arguments"
+        arguments,
+        _TRANSACTION_ARGUMENT_KEYS,
+        "arguments",
+        scope="transaction_top",
     )
     _validate_detail(arguments)
     has_files = "files" in arguments
@@ -725,7 +880,16 @@ def _validate_transaction_arguments(
     if sum((has_files, has_transaction_id, has_cancellation_id)) != 1:
         raise ToolInputError(
             "provide exactly one of files, transactionId, or "
-            "cancelTransactionId"
+            "cancelTransactionId",
+            hint=(
+                'Pass files: [{"file":"...","expectedSha256":"...",'
+                '"operations":[{"op":"edit","old":"...","new":"..."}]}] to '
+                "edit/create/remove, transactionId alone to confirm a dryRun, "
+                "or cancelTransactionId alone to cancel. Top-level "
+                "operations, paths/path, read, kind, edits, and "
+                "oldString/newString are not accepted; use old/new inside "
+                "files[i].operations[j]."
+            ),
         )
     if has_transaction_id:
         _require_non_empty_string(
@@ -2196,6 +2360,17 @@ def _tool_failure(error: Exception, command: str) -> Dict[str, Any]:
         payload["transactionIdConsumed"] = transaction_id_consumed
     payload["transport"] = "mcp-structured"
     payload["serverInstanceId"] = SERVER_INSTANCE_ID
+    error_payload = payload.get("error")
+    if isinstance(error_payload, dict) and (
+        payload.get("failureReason") == "validation_error"
+        or error_payload.get("type") == "validation_error"
+    ):
+        allowed_fields = _TOP_LEVEL_FIELDS_BY_TOOL.get(command)
+        if allowed_fields is not None:
+            error_payload["allowedFields"] = list(allowed_fields)
+        hint = getattr(error, "hint", None)
+        if hint:
+            error_payload["hint"] = hint
     result = _tool_result(payload)
     result["isError"] = True
     return result
@@ -2403,92 +2578,88 @@ def _internal_tool_failure(
 
 
 FILE_ITEM_SCHEMA = {
-    "oneOf": [
-        {"type": "string", "minLength": 1},
-        {
-            "type": "object",
-            "properties": {
-                "file": {"type": "string", "minLength": 1},
-                "encoding": {"type": "string", "minLength": 1},
-                "inputEncoding": {"type": "string", "minLength": 1},
-                "followSymlink": {"type": "boolean"},
-                "maxBytes": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_FILE_BYTES,
-                },
-                "expectedSha256": {
-                    "type": "string",
-                    "pattern": "^[0-9a-fA-F]{64}$",
-                },
-                "read": {
-                    "type": "boolean",
-                    "description": (
-                        "Return a bounded text window and sha256 from the same "
-                        "file snapshot. Window fields require read: true."
-                    ),
-                },
-                "startLine": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": (
-                        "First line of inclusive range; requires endLine. "
-                        "Mutually exclusive with aroundPattern."
-                    ),
-                },
-                "endLine": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": (
-                        "Last line of inclusive range; requires startLine."
-                    ),
-                },
-                "aroundPattern": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": (
-                        "Literal single-line substring (not regex); window "
-                        "centers on its first match. Mutually exclusive with "
-                        "startLine/endLine."
-                    ),
-                },
-                "contextLines": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": (
-                        "Lines above/below aroundPattern match (default 40); "
-                        "requires aroundPattern."
-                    ),
-                },
-                "maxLines": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": core.STAT_READ_MAX_LINES,
-                    "description": "Per-file read window line limit.",
-                },
-                "maxChars": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": core.STAT_READ_MAX_CHARS,
-                    "description": (
-                        "Per-file read window character limit; cannot exceed "
-                        "maxBytes."
-                    ),
-                },
-            },
-            "required": ["file"],
-            "additionalProperties": False,
+    "type": ["string", "object"],
+    "minLength": 1,
+    "properties": {
+        "file": {"type": "string", "minLength": 1},
+        "encoding": {"type": "string", "minLength": 1},
+        "inputEncoding": {"type": "string", "minLength": 1},
+        "followSymlink": {"type": "boolean"},
+        "maxBytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": MAX_FILE_BYTES,
         },
-    ]
+        "expectedSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$",
+        },
+        "read": {
+            "type": "boolean",
+            "description": (
+                "Return a bounded text window and sha256 from the same "
+                "file snapshot. Window fields require read: true."
+            ),
+        },
+        "startLine": {
+            "type": "integer",
+            "minimum": 1,
+            "description": (
+                "First line of inclusive range; requires endLine. "
+                "Mutually exclusive with aroundPattern."
+            ),
+        },
+        "endLine": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Last line of inclusive range; requires startLine."
+        },
+        "aroundPattern": {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                "Literal single-line substring (not regex); window "
+                "centers on its first match. Mutually exclusive with "
+                "startLine/endLine."
+            ),
+        },
+        "contextLines": {
+            "type": "integer",
+            "minimum": 0,
+            "description": (
+                "Lines above/below aroundPattern match (default 40); "
+                "requires aroundPattern."
+            ),
+        },
+        "maxLines": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": core.STAT_READ_MAX_LINES,
+            "description": "Per-file read window line limit.",
+        },
+        "maxChars": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": core.STAT_READ_MAX_CHARS,
+            "description": (
+                "Per-file read window character limit; cannot exceed "
+                "maxBytes."
+            ),
+        },
+    },
+    "required": ["file"],
+    "additionalProperties": False,
 }
 
 TRANSACTION_OPERATION_SCHEMA = {
     "type": "object",
     "description": (
-        "A structured safe-edit operation. Use op to select the operation. "
-        "Fields are validated per operation. External file, stdin, and "
-        "Base64 argument transports are not accepted. Set expected_count "
-        "on every edit before enabling transaction-wide relaxed matching."
+        "A structured safe-edit operation; use op to select the operation. "
+        "Required fields per op: edit old+new; regex pattern+replacement; "
+        "insert line+text; prepend/append text; delete line; delete-lines "
+        "start+end or anchor_pattern; replace-lines text and start+end or "
+        "anchor_pattern. Set expected_count on every edit before relaxed "
+        "matching. Unknown fields and cross-field combinations are rejected."
     ),
     "properties": {
         "op": {
@@ -2503,9 +2674,15 @@ TRANSACTION_OPERATION_SCHEMA = {
                 "replace-lines",
                 "delete-lines",
             ],
+            "description": (
+                "edit needs old+new; regex needs pattern+replacement; insert "
+                "needs line+text; prepend/append need text; delete needs line; "
+                "delete-lines needs start+end or anchor_pattern; replace-lines "
+                "needs text and start+end or anchor_pattern."
+            ),
         },
-        "old": {"type": "string"},
-        "new": {"type": "string"},
+        "old": {"type": "string", "description": "Text to replace (edit)."},
+        "new": {"type": "string", "description": "Replacement text (edit)."},
         "expected_count": {
             "type": "integer",
             "minimum": 0,
@@ -2518,28 +2695,30 @@ TRANSACTION_OPERATION_SCHEMA = {
         "context_after": {"type": "string"},
         "first": {"type": "boolean"},
         "no_op_ok": {"type": "boolean"},
-        "pattern": {"type": "string"},
-        "replacement": {"type": "string"},
+        "pattern": {"type": "string", "description": "Regex pattern."},
+        "replacement": {
+            "type": "string",
+            "description": "Regex replacement text.",
+        },
         "flags": {"type": "string"},
         "count": {"type": "integer", "minimum": 0},
         "literal_replacement": {"type": "boolean"},
-        "text": {"type": "string"},
+        "text": {
+            "type": "string",
+            "description": "Text for insert, prepend, append, replace-lines.",
+        },
         "line": {"type": "integer", "minimum": 1},
         "start": {"type": "integer", "minimum": 1},
         "end": {"type": "integer", "minimum": 1},
         "anchor_pattern": {"type": "string", "minLength": 1},
         "anchor_occurrence": {"type": "integer", "minimum": 1},
         "offset_start": {
-            "oneOf": [
-                {"type": "integer"},
-                {"type": "string", "pattern": "^[+-]?\\d+$"},
-            ]
+            "type": ["integer", "string"],
+            "pattern": "^[+-]?\\d+$",
         },
         "offset_end": {
-            "oneOf": [
-                {"type": "integer"},
-                {"type": "string", "pattern": "^[+-]?\\d+$"},
-            ]
+            "type": ["integer", "string"],
+            "pattern": "^[+-]?\\d+$",
         },
         "preserve_indent": {
             "type": "boolean",
@@ -2551,47 +2730,6 @@ TRANSACTION_OPERATION_SCHEMA = {
         },
     },
     "required": ["op"],
-    "oneOf": [
-        {
-            "properties": {"op": {"const": "edit"}},
-            "required": ["old", "new"],
-        },
-        {
-            "properties": {"op": {"const": "regex"}},
-            "required": ["pattern", "replacement"],
-        },
-        {
-            "properties": {"op": {"const": "insert"}},
-            "required": ["line", "text"],
-        },
-        {
-            "properties": {"op": {"const": "prepend"}},
-            "required": ["text"],
-        },
-        {
-            "properties": {"op": {"const": "append"}},
-            "required": ["text"],
-        },
-        {
-            "properties": {"op": {"const": "delete"}},
-            "required": ["line"],
-        },
-        {
-            "properties": {"op": {"const": "delete-lines"}},
-            "anyOf": [
-                {"required": ["start", "end"]},
-                {"required": ["anchor_pattern"]},
-            ],
-        },
-        {
-            "properties": {"op": {"const": "replace-lines"}},
-            "required": ["text"],
-            "anyOf": [
-                {"required": ["start", "end"]},
-                {"required": ["anchor_pattern"]},
-            ],
-        },
-    ],
     "additionalProperties": False,
 }
 
@@ -2802,8 +2940,9 @@ TOOLS = [
                     "maxItems": MAX_FILES,
                     "items": TRANSACTION_ITEM_SCHEMA,
                     "description": (
-                        "Payload for preview or direct apply. Omit when "
-                        "confirming a cached dry-run transaction."
+                        "Payload for preview or direct apply. Pass exactly one "
+                        "of files, transactionId, or cancelTransactionId; omit "
+                        "files when confirming a cached dry-run transaction."
                     ),
                 },
                 "transactionId": {
@@ -2853,15 +2992,14 @@ TOOLS = [
                 },
                 "fuzzy": {"type": "boolean", "default": False},
                 "fuzzyWorkers": {
-                    "oneOf": [
-                        {"const": "auto"},
-                        {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 8,
-                        },
-                    ],
+                    "type": ["string", "integer"],
+                    "pattern": "^auto$",
+                    "minimum": 1,
+                    "maximum": 8,
                     "default": "auto",
+                    "description": (
+                        'Either "auto" or a worker count from 1 to 8.'
+                    ),
                 },
                 "lockTimeout": {
                     "type": "number",
@@ -2873,25 +3011,6 @@ TOOLS = [
                     "minimum": 0,
                 },
             },
-            "oneOf": [
-                {
-                    "required": ["files"],
-                    "not": {
-                        "anyOf": [
-                            {"required": ["transactionId"]},
-                            {"required": ["cancelTransactionId"]},
-                        ]
-                    },
-                },
-                {
-                    "required": ["transactionId"],
-                    "maxProperties": 1,
-                },
-                {
-                    "required": ["cancelTransactionId"],
-                    "maxProperties": 1,
-                },
-            ],
             "additionalProperties": False,
         },
         "annotations": {

@@ -136,6 +136,11 @@ codex plugin add safe-edit-skill@safe-edit
 operation 只接受各操作已声明的字段；`old_string`、`expectedCount` 等未知字段会
 直接返回 `validation_error`，不会静默忽略。MCP operation 不接受 `*_file`、
 `*_stdin` 或 `*_base64` 外部参数通道，复杂内容应直接放入 `old`、`new` 或 `text`。
+广播的 MCP `inputSchema` 保持扁平，避免 `oneOf`/`anyOf`/`not`/`maxProperties`
+或 `const` 判别联合导致 code-mode 无法渲染类型签名；按 `op` 的必填字段与顶层
+互斥仍由服务端严格校验。`validation_error` 的 `error` 附带 `allowedFields` 和
+针对常见误用（顶层 `operations`、旧参数名 `paths`/`path`/`read`/`kind`/`edits`、
+`oldString`/`newString` 等）的 `hint`，并保留原有 `type`/`message`/`reason` 字段。
 
 已有文件的解码默认自动探测，可用 `inputEncoding` 显式覆盖；`encoding` 在 edit
 中是输出编码，在 create 中是新建文件的显式编码。`safe_edit_stat` 返回的
